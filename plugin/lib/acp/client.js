@@ -138,16 +138,30 @@ export class AcpClient extends EventEmitter {
 		// The unfinished line, in pieces: each chunk is searched once for its newline (audit F10: searching the whole
 		// buffer on every chunk was quadratic for a long line, such as a replayed image).
 		let parts = [];
-		let partLen = 0;
+		let partBytes = 0;
+		let lineRefused = false;
+		const refuseLine = () => {
+			parts = [];
+			partBytes = 0;
+			lineRefused = true;
+			this.kill();
+		};
 		this.child.stdout?.setEncoding("utf8");
 		this.child.stdout?.on("data", (d) => {
+			if (lineRefused) return;
 			let from = 0;
 			let i;
 			while ((i = d.indexOf("\n", from)) >= 0) {
 				const piece = d.slice(from, i);
-				const line = (partLen ? parts.join("") + piece : piece).trim();
+				// Check before joining or parsing, including the piece that ends the line. UTF-8 bytes,
+				// rather than JS characters, keep non-ASCII output within the same memory budget.
+				if (partBytes + Buffer.byteLength(piece, "utf8") > MAX_LINE) {
+					refuseLine();
+					return;
+				}
+				const line = (partBytes ? parts.join("") + piece : piece).trim();
 				parts = [];
-				partLen = 0;
+				partBytes = 0;
 				from = i + 1;
 				if (line === "") continue;
 				let msg;
@@ -159,13 +173,13 @@ export class AcpClient extends EventEmitter {
 				this.#dispatch(msg);
 			}
 			if (from < d.length) {
-				parts.push(from === 0 ? d : d.slice(from));
-				partLen += d.length - from;
-				if (partLen > MAX_LINE) {
-					parts = [];
-					partLen = 0;
-					this.kill();
+				const piece = from === 0 ? d : d.slice(from);
+				partBytes += Buffer.byteLength(piece, "utf8");
+				if (partBytes > MAX_LINE) {
+					refuseLine();
+					return;
 				}
+				parts.push(piece);
 			}
 		});
 	}

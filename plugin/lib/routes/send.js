@@ -8,6 +8,7 @@
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { receiptExpired } from "../api-helpers.js";
 import { firstRootAgent } from "../host-compat.js";
+import { logAttachmentFailure, sendAttachment } from "../attachment-serve.js";
 import { guardRes, requireGet, requirePost, sendJson } from "../http-util.js";
 import { rpcError } from "../rpc-adapter.js";
 import { MAX_MESSAGE_CHARS } from "../phone-push.js";
@@ -64,6 +65,8 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		// T-107: a reply typed or dictated on a watch / notification while the app is alive (live link, LAN too).
 		// Text only, at most MAX_MESSAGE_CHARS, marked "from watch" in the timeline. Absent = unchanged.
 		const wrist = body?.via === "wrist";
+		// T-111: dictated on the watch. Only changes the mark in the timeline.
+		const voice = wrist && body?.voice === true;
 		if (wrist && (images.length > 0 || text.trim() === "" || [...text].length > MAX_MESSAGE_CHARS)) return error(res, 400, "bad-request", "wrist reply");
 		const agents = ctx.get("agents");
 		if (!agents) return error(res, 503, "agents-unavailable");
@@ -126,7 +129,10 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 			sendJson(res, status, configDegraded ? { ...resultBody, configDegraded: true } : resultBody);
 		};
 		if (wristRepeat) return finalize(res, 200, { ok: true, agentId: target.id, mode: "duplicate", note: "wrist-already-delivered" });
-		if (wrist && sessionId && answerWristQuestion(sessionId, text)) return finalize(res, 200, { ok: true, accepted: true, agentId: target.id, mode: "answer" });
+		const asked = wrist && sessionId ? answerWristQuestion(sessionId, text) : false;
+		// T-107 rest: several questions wait; one reply answers none, and queueing it would hide it until they time out.
+		if (asked === "several") return finalize(res, 409, { ok: false, error: "several-questions", message: "This question has several parts; answer it in the app." });
+		if (asked) return finalize(res, 200, { ok: true, accepted: true, agentId: target.id, mode: "answer" });
 		// v3.0.0 图像链路：与 PC 端完全同 wire——{type:'image', mediaType, data, name?}
 		// 送给内核 session.prompt（内核做限额/降采样/附件落盘）；纯文本仍走 followup（零回归）。
 		const content = text.trim() !== ""
@@ -142,7 +148,7 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		let message;
 		try {
 			message = createUserMessage({ content: [{ type: "text", text }], source: wrist ? { kind: "user", via: "wrist" } : { kind: "user" } });
-			if (wrist) markWristMessage(message.id);
+			if (wrist) markWristMessage(message.id, { voice });
 		} catch (err) {
 			ctx.logger.warn(`mobile-remote: /send 消息体构造失败：${failureDetail(err)}`);
 			finalize(res, 500, { error: "send-failed", detail: failureDetail(err) });
@@ -164,7 +170,7 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 				// 运行中 + 排队（或空闲降级前的插队）：持存，任务结束才释放
 				const heldEntry = hasImages
 					? { id: message.id, text, images, at: Date.now() }
-					: { id: message.id, text, at: Date.now(), ...(wrist ? { via: "wrist" } : {}) };
+					: { id: message.id, text, at: Date.now(), ...(wrist ? { via: "wrist", ...(voice ? { voice } : {}) } : {}) };
 				heldQueue.set(target.id, [...heldOf(target.id), heldEntry]);
 				persistHeld();
 				broadcastQueue(target.id);
@@ -238,25 +244,21 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		try {
 			const value = await apiRpc("session.attachment", { sessionId, attachmentId }, 30_000);
 			const ref = value?.attachment;
-			if (!ref || typeof value?.data !== "string" || value.data === "") return error(res, 404, "attachment-not-found");
-			const buf = Buffer.from(value.data, "base64");
+			if (!ref || typeof value?.data !== "string" || value.data === "") {
+				logAttachmentFailure(ctx.logger, sessionId, attachmentId, 404, "attachment-not-found");
+				return error(res, 404, "attachment-not-found");
+			}
 			guardRes(res);
-			res.writeHead(200, {
-				"content-type": typeof ref.mediaType === "string" ? ref.mediaType : "image/jpeg",
-				"content-length": buf.length,
-				"cache-control": "private, max-age=3600",
-				// v3.0.0(热修 04)：与 sendJson 同策略——图片取完即断，不留下可被复用的半关连接
-				"connection": "close",
-				"x-attachment-meta": JSON.stringify({
-					width: Number.isFinite(ref.width) ? ref.width : 0,
-					height: Number.isFinite(ref.height) ? ref.height : 0,
-					bytes: Number.isFinite(ref.bytes) ? ref.bytes : buf.length,
-					name: typeof ref.name === "string" ? ref.name : null,
-				}),
+			// T-129: thumbnails, Range, and an ASCII meta header (a Chinese image name used to throw ERR_INVALID_CHAR here).
+			await sendAttachment(req, res, Buffer.from(value.data, "base64"), {
+				url, key: `${sessionId}/${attachmentId}`, logger: ctx.logger, thumbs: deps.config?.attachmentThumbs?.enabled !== false,
+				mediaType: typeof ref.mediaType === "string" ? ref.mediaType : "image/jpeg", meta: ref,
 			});
-			res.end(buf);
 		} catch (err) {
-			return error(res, ...rpcError(err, "attachment-failed"));
+			const [status, code, detail] = rpcError(err, "attachment-failed");
+			logAttachmentFailure(ctx.logger, sessionId, attachmentId, status, code);
+			if (res.headersSent) return res.destroy();
+			return error(res, status, code, detail);
 		}
 		return;
 	}
@@ -325,7 +327,9 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 						const running = agent.status !== "idle" && typeof agent.steer === "function";
 						await promptImage(sessionId, running ? "steer" : "queue", heldContentOf(item));
 					} else {
-						const message = createUserMessage({ content: [{ type: "text", text: item.text }], source: { kind: "user" } });
+						const wrist = item.via === "wrist"; // T-148: "send now" keeps the watch mark, as the idle release does
+						const message = createUserMessage({ content: [{ type: "text", text: item.text }], source: wrist ? { kind: "user", via: "wrist" } : { kind: "user" } });
+						if (wrist) markWristMessage(message.id, item);
 						if (agent.status !== "idle" && typeof agent.steer === "function") {
 							agent.steer(message);
 						} else {

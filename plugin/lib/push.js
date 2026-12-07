@@ -2,6 +2,7 @@
  * 第三方推送通道的请求构造。
  * 从 lib/index.js 原样拆出（行为不变）。
  */
+import { redactSecretText } from "./api-helpers.js";
 
 /**
  * ntfy 发布请求（v3.1.4，issue #14 Bug3）。
@@ -28,8 +29,30 @@ export function ntfyPublish(url, payload = {}) {
 	};
 }
 
+/** T-182: an error about this channel may quote its address or key, whatever the key looks like. */
+export function pushErrorText(err, address) {
+	let text = String(err?.message ?? err);
+	try {
+		const url = new URL(address);
+		text = text.split(address).join(`${url.origin}/<redacted>`);
+		const keys = [url.pathname.split("/").filter(Boolean).pop() ?? "", ...url.searchParams.values()];
+		for (const key of keys) if (key.length >= 8) text = text.split(key).join("<redacted>");
+	} catch {
+		/* not a URL: the general rules below still apply */
+	}
+	return redactSecretText(text);
+}
+
 /** 按通道格式（serverchan / ntfy / bark / wecom / generic）构造并发送一次推送；失败抛错，由调用方记录。 */
-export async function pushToChannel(logger, target, kind, kindLabel, title, detail, sessionId) {
+export async function pushToChannel(logger, target, ...message) {
+	try {
+		await sendToChannel(logger, target, ...message);
+	} catch (err) {
+		throw new Error(pushErrorText(err, target.url));
+	}
+}
+
+async function sendToChannel(logger, target, kind, kindLabel, title, detail, sessionId) {
 	const desp = detail || "详情请在 DSH Remote App 中查看";
 	let url = target.url;
 	const headers = { "user-agent": "dsh-mobile-remote" };
@@ -59,7 +82,7 @@ export async function pushToChannel(logger, target, kind, kindLabel, title, deta
 		try {
 			return await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
 		} catch (err) {
-			logger.info?.(`mobile-remote: push 首试失败（${target.name}）：${err?.message ?? err}，重试一次`);
+			logger.info?.(`mobile-remote: push 首试失败（${target.name}）：${pushErrorText(err, target.url)}，重试一次`);
 			return await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) });
 		}
 	};

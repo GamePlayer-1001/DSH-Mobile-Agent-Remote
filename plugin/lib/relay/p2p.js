@@ -2,7 +2,7 @@
  * P2P data channel transport, PC side (T-43). Experimental, off by default (`p2p.enabled`).
  *
  * The phone opens a signal connection (T-26, ./signal.js), sends an `offer`; this module answers with
- * a WebRTC peer built on `werift` (pure JS, a regular dependency since 3.4.1 (the desktop app's plugin page refuses non-plugin packages, so an optional peer was out of reach for its users); loaded only when p2p is enabled),
+ * a WebRTC peer built on `werift` (pure JS, shipped inside the plugin since 3.4.1 because the desktop app's plugin page refuses non-plugin packages; since T-87 as werift's vendored ESM bundle in vendor/werift/, without the 12 MB `mediabunny` the npm package pulls in; loaded only when p2p is enabled),
  * and trickles ICE both ways over the same Noise-encrypted signal connection. Nothing about the offer,
  * the answer or the candidates is ever logged, and none of it reaches the relay in the clear.
  *
@@ -29,7 +29,8 @@ export const DEFAULT_STUN = Object.freeze(["stun:stun.cloudflare.com:3478"]);
 export const MAX_LOCAL_CANDIDATES = 24;
 export const P2P_TIMING = Object.freeze({ openMs: 15_000, maxPeers: 4, stunGatherSec: 3 });
 
-const loadWerift = () => import("werift");
+/** werift's own ESM bundle, vendored without its media dependencies (T-87, tools/vendor-werift.mjs). */
+export const loadWerift = () => import("../../vendor/werift/index.mjs");
 
 /**
  * The host name to send as SNI for TURN over TLS (T-48): the first `turns:` URL's host, unless it is an IP.

@@ -10,8 +10,7 @@ import { redactPathText } from "./api-helpers.js";
 //    session.history → session/control、goal.create → goals/create、subagent.* → subagents.*）；
 // ② 载荷按新参数形态适配（单 request 包装 / 多参数平铺 / 零参数，见网关 typert 定义）；
 // ③ 桌面 2.0.5 起 /api HTTP 通道被浏览器访问门禁+会话 Cookie 鉴权关闭（插件 fetch 必 403），
-//    统一改走进程内 ctx.typertGateway.invokeRpc（@Remote 网关，与宿主同域直通服务层）。
-//    旧宿主（无网关 / 接口未迁移）保留原 HTTP /api 降级路径（载荷保持旧契约不适配）。
+//    统一改走进程内 ctx.typertGateway（@Remote 网关，与宿主同域直通服务层；T-51 起只用其公开契约，见 createHostGateway）。
 // v3.1.5（PR #11 P0）：goal/subagent 的命名空间在内核注册表里是**复数**且参数是命名 wire 字段。
 // 网关按 `<namespace>/<method>` 严格查表并在 assertExactArguments 里逐字段比对
 // （@deepseek-ai/dsh-api-gateway/lib/index.js:738-762、1040-1051：endpoint 缺失报
@@ -106,3 +105,85 @@ export const rpcError = (err, fallbackCode) => {
 	}
 	return [status, code, message];
 };
+
+/**
+ * T-51: the one door from this plugin into DSH. It uses only the gateway's PUBLIC contract
+ * (@deepseek-ai/dsh-api-gateway `TypertGateway`: `invoke`, `stream`, `wireStream.open` / `wireStream.failure`,
+ * the same in every DSH our peer range admits, 0.2.1-rc.2 … 0.2.3-alpha.3) and, for the one call the gateway has
+ * no public method for (answering a forwarded event, `$events/result`, which the gateway takes on the shared
+ * `/api` channel), `connection.createSharedFetchHandler("/api")`. The private `invokeRpc` / `dispatchRpc` /
+ * `openWireStream` and their 0.1.x / 0.2.0 arities are no longer called.
+ *
+ * Every call speaks as one in-process owner Peer (`connection.createPeer`, required since 0.2.1-rc.2), cached while
+ * it lives: `$events/result` must come from the Peer that opened `$events`. `dispose()` releases it on unload.
+ */
+export function createHostGateway(ctx) {
+	let peer = null;
+	const service = (name) => {
+		try {
+			return ctx.get(name);
+		} catch {
+			return undefined;
+		}
+	};
+	/** The gateway service when it has the public contract, else undefined. */
+	const gateway = () => {
+		const g = service("typertGateway");
+		return typeof g?.invoke === "function" && typeof g.stream === "function" ? g : undefined;
+	};
+	const ownerPeer = () => {
+		const connection = service("connection");
+		if (typeof connection?.createPeer !== "function") return undefined;
+		if (peer !== null && !(peer.signal instanceof AbortSignal && peer.signal.aborted)) return peer;
+		try {
+			peer = connection.createPeer({ principal: { kind: "owner" }, interactions: "answer" });
+		} catch (err) {
+			peer = null;
+			ctx.logger.warn?.(`mobile-remote: connection.createPeer 失败（${err?.message ?? err}）——网关调用会失败；诊断 gateway.eventsPeer 可归因`);
+		}
+		return peer ?? undefined;
+	};
+	const need = () => gateway() ?? (() => { throw Object.assign(new Error("the host has no in-process gateway"), { status: 502 }); })();
+	const request = (endpoint, args, extra) => {
+		const p = ownerPeer();
+		const [namespace, method] = endpoint.split("/");
+		return { namespace, method, args, peer: p, signal: p?.signal, ...extra };
+	};
+	/**
+	 * Unary call. Resolves to the business value; a failure becomes an Error with the gateway's stable code and the
+	 * status 400, as the old envelope did (`wireStream.failure` is the gateway's own mapping of a thrown error).
+	 */
+	const invoke = async (endpoint, args) => {
+		const g = need();
+		try {
+			return await g.invoke(request(endpoint, args));
+		} catch (err) {
+			const f = typeof g.wireStream?.failure === "function" ? g.wireStream.failure(err) : err;
+			throw Object.assign(new Error(f?.message ?? `${endpoint} failed`), { status: 400, code: f?.code });
+		}
+	};
+	/** Stream call (`extra`: `signal`, `uplink`). Errors are the host's own, as before. */
+	const stream = async (endpoint, args, extra) => need().stream(request(endpoint, args, extra));
+	/** Open the forwarded-event stream (`$events`, owned by the gateway, so through its carrier adapter). */
+	const openEvents = async (signal) => {
+		const p = ownerPeer();
+		return { peer: p, stream: await need().wireStream.open("$events", { args: {} }, (async function* () {})(), p, signal) };
+	};
+	/** Answer one forwarded event as `as` (the Peer that opened `$events`). Resolves to the result envelope. */
+	const answerEvent = async (args, as) => {
+		const handler = service("connection")?.createSharedFetchHandler?.("/api");
+		if (typeof handler?.fetch !== "function") return { ok: false, error: { code: "connection-unavailable" } };
+		const body = JSON.stringify({ type: "client-request", rpcId: randomUUID(), method: "$events/result", payload: { args } });
+		const res = await handler.fetch(new Request("http://127.0.0.1/api/$events/result", { method: "POST", headers: { "content-type": "application/json" }, body }), as);
+		const reply = await res.json().catch(() => undefined);
+		return reply?.result ?? { ok: false, error: { code: `http-${res.status}` } };
+	};
+	const dispose = () => {
+		const p = peer;
+		peer = null;
+		try {
+			Promise.resolve(p?.dispose?.()).catch(() => {});
+		} catch { /* unloading */ }
+	};
+	return { gateway, ownerPeer, get peer() { return peer; }, invoke, stream, openEvents, answerEvent, dispose };
+}

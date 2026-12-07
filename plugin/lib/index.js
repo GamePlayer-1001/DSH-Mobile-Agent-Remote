@@ -1,5 +1,5 @@
 /**
- * dsh-mobile-remote — 手机远程操作 dsh agent 的 host 插件。
+ * DSH Mobile-Agent Remote（@dsh-mobile/mobile-remote）— 手机远程操作 dsh agent 的 host 插件。
  *
  * 在 web profile 的 webserver 上注册 /m 前缀路由，提供移动端 API 与 SSE 事件桥：
  * 发消息（agent.followup / steer）、看进度与收通知（session/event + agent/status
@@ -29,9 +29,10 @@ import { createAssistantPrefs, modeBrief } from "./assistant-prefs.js";
 import { activePersonaCard, createPersonaCardStore, createPersonaRoutes, personaPromptText } from "./persona-cards.js";
 import { createGitReadService } from "./git-read-service.js";
 import { createLoginRateLimiter } from "./rate-limit.js";
-import { RPC_ENDPOINT_RENAMES, RPC_PAYLOAD_ADAPTER, RPC_STREAM_METHODS, projectionOf } from "./rpc-adapter.js";
+import { RPC_ENDPOINT_RENAMES, RPC_PAYLOAD_ADAPTER, RPC_STREAM_METHODS, createHostGateway, projectionOf } from "./rpc-adapter.js";
 import { guardRes, sendJson, sendError, readBody, requireGet } from "./http-util.js";
-import { createPlainLanPolicy, PLAIN_REFUSED_DETAIL } from "./lan-plaintext.js";
+// D44 / T-127: the access token is never taken in clear from another device; phones use the encrypted LAN path (/v1/lan) or the relay.
+const PLAIN_REFUSED_DETAIL = "这台电脑只接受局域网加密连接：请把 App 和电脑上的插件更新到最新版，然后在电脑上重新扫描「连接移动端设备」的二维码 / this computer accepts only the encrypted local connection: update the app and the plugin, then scan the computer's pairing QR code again";
 import { AUTO as AUTO_TOKEN, effectiveAuthSetting, mobileRemoteStateDir, resolveAuthToken, resolveLanBridgeEnabled, resolveLanBridgePort, formatConnectionBanner } from "./auto-config.js";
 import { loadOrCreateIdentity, loadRetiredIdentities } from "./relay/identity.js";
 import { DeviceStore } from "./relay/devices.js";
@@ -46,15 +47,17 @@ export { Config, DEFAULT_ENUMERATION_BUDGET_MS, DEFAULT_WARM_UP_TITLE_BUDGET_MS 
 import { DEFAULT_ENUMERATION_BUDGET_MS, DEFAULT_WARM_UP_TITLE_BUDGET_MS } from "./config.js";
 import { advertisedIpv4, localIpv4 } from "./net-interfaces.js";
 import { FILE_RANGE_CAPABILITIES, clampText, mapBounded, normalizeServerPath, orderQrAddresses, pruneReceiptMap, receiptExpired, redactPathText, requestAbort, requestHeaderText, validateQuestionAnswers } from "./api-helpers.js";
-import { capabilityState, firstRootAgent, hostPeerSource, jobsCallerFor, jobsNeedsSessionId, readSettingsSection, readSettingsSectionStrict, wireStreamTakesControl } from "./host-compat.js";
+import { capabilityState, firstRootAgent, hostPeerSource, jobsCallerFor, jobsNeedsSessionId, readSettingsSection, readSettingsSectionStrict } from "./host-compat.js";
 import { pushToChannel as deliverPush } from "./push.js";
 import { createProactiveScheduler } from "./proactive.js";
 import { CHATTING_MS, DEFAULT_IDLE_MS, isUserIdle, pickMaterial } from "./proactive-material.js";
 import { createReminderRoutes, createReminderStore } from "./reminders.js";
 import { createBreakReminder, isUserActivityEvent } from "./break-reminder.js";
 import { createKeepAwake, hubTurnsRunning, jobsRunning } from "./keep-awake.js";
+import { createDshStallWatch } from "./stall-watch.js"; // T-130 (1)
 import { computerMayAsk } from "./peer/computer-access.js";
-import { kindLabelOf, notifyBody, notifyHeadline, parseHm, shouldSuppressForQuietHours } from "./notify-copy.js";
+import { kindLabelOf, notifyBody, notifyHeadline, parseHm, shouldSuppressForQuietHours } from "./notify-copy.js"; import { pushCopy } from "./push-copy.js";
+import { askDetail, createApprovalRisk } from "./approval-risk.js"; // T-132
 import { compareSessionsForList, latestMessageTimeOf, planMessageTimePrune } from "./session-list.js";
 import { EVENT_TIMELINE_CAPABILITIES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isTimelineRecord, isVisibleConversationMessage, markWristMessage, summarizeEvent } from "./timeline.js";
 import { SEEDED_PREFIX_ERROR_MESSAGE, classifyTurnOutlineReadError, createTurnOutlineQueue, raceWithDeadline, turnOutlineCapabilityOf, turnOutlineStateOf } from "./turn-outline.js";
@@ -67,17 +70,17 @@ import { handleSessionsRoutes } from "./routes/sessions.js";
 import { handleHistoryRoutes } from "./routes/history.js";
 import { handleModelsRoutes } from "./routes/models.js";
 import { handleNotificationsRoutes } from "./routes/notifications.js";
-import { handleUsageRoutes } from "./routes/usage.js";
+import { handleUsageRoutes } from "./routes/usage.js"; import { createUsageHistory } from "./usage-history.js"; import { createQuota } from "./quota/service.js";
 import { handleDiagnosticsRoutes } from "./routes/diagnostics.js";
 import { handleFilesRoutes } from "./routes/files.js";
 import { handleAgentsRoutes } from "./routes/agents.js";
 import { handleHostServicesRoutes } from "./routes/host-services.js"; // plan appendix D #12 / #6 / #13
 import { handleToolboxRoutes } from "./routes/toolbox.js"; import { handleAgentHubRoutes } from "./routes/agent-hub.js"; import { createAgentHub } from "./acp/wire.js"; // R5 Agent Hub (T-88–T-90)
 import { createToolbox } from "./toolbox.js";
-import { runRouteGroups } from "./routes/route-groups.js";
+import { runRouteGroups } from "./routes/route-groups.js"; import { handleTerminalRoutes } from "./routes/terminal.js"; // T-166
 export { codexProxyUrl } from "./account-usage-query.js";
 export { classifyFetchFailure, normalizeServerPath, orderQrAddresses, pruneReceiptMap, receiptExpired, redactPathText, requestAbort, requestHeaderText, safeFailureReason, validateQuestionAnswers } from "./api-helpers.js";
-export { capabilityState, createInProcessPeer, firstRootAgent, hostPeerSource, jobsCallerFor, jobsNeedsSessionId, liveRootAgents, readSettingsSection, readSettingsSectionStrict, wireStreamTakesControl } from "./host-compat.js";
+export { capabilityState, firstRootAgent, hostPeerSource, jobsCallerFor, jobsNeedsSessionId, liveRootAgents, readSettingsSection, readSettingsSectionStrict } from "./host-compat.js";
 export { ntfyPublish } from "./push.js";
 export { CORPUS_FRESH_MS, compareSessionsForList, latestMessageTimeOf, planMessageTimePrune, sessionListSortKey } from "./session-list.js";
 export { MESSAGE_EVENT_TYPES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isMessageEventType, isTimelineRecord, isVisibleConversationMessage, summarizeEvent } from "./timeline.js";
@@ -98,7 +101,7 @@ const ROUTE_GROUPS = [
 	handleDiagnosticsRoutes,
 	handleFilesRoutes,
 	handleAgentsRoutes, handleHostServicesRoutes,
-	handleToolboxRoutes, handleAgentHubRoutes,
+	handleToolboxRoutes, handleAgentHubRoutes, handleTerminalRoutes,
 ];
 
 /** Cordis 插件名（cordis.patch.yml 中按此 id 引用）。 */
@@ -209,6 +212,8 @@ export function apply(ctx, configInput) {
 	// 状态目录：与口令（auto-config）、中继身份同一个根，统一遵守 DSH_HOME（默认 ~/.dsh/mobile-remote）。
 	const STATE_DIR = mobileRemoteStateDir();
 	const uploads = createResumableUploads(ctx, STATE_DIR);
+	const usageHistory = createUsageHistory({ dir: STATE_DIR, enabled: config.usageHistory?.enabled !== false, logger: ctx.logger, // T-135
+		query: () => ctx.get("sessionQuery"), eventsOf: (s) => eventsOf(s) }); ctx.effect(() => () => usageHistory.dispose());
 	// ── 长期记忆（v3.3.0，T7）─────────────────────────────────────────────
 	// 懒加载 + 默认关闭：配置没开时完全不碰磁盘，也不创建 memory.db。
 	// 打开后仍然只有本机文件，不经过任何服务器。
@@ -804,7 +809,7 @@ export function apply(ctx, configInput) {
 								...(Array.isArray(m.images) && m.images.length > 0
 									? { images: m.images.filter((im) => im && typeof im?.data === "string" && typeof im?.mediaType === "string") }
 									: {}),
-								at: Number(m.at) || 0, ...(m.via === "wrist" ? { via: "wrist" } : {}), // T-107
+								at: Number(m.at) || 0, ...(m.via === "wrist" ? { via: "wrist", ...(m.voice === true ? { voice: true } : {}) } : {}), // T-107, T-148
 							})));
 					}
 				}
@@ -891,7 +896,7 @@ export function apply(ctx, configInput) {
 		return parts;
 	};
 	/** 图片消息经内核 session.prompt 发送（与 PC 端同 wire；限额/降采样由内核负责）。 */
-	const promptImage = (sessionId, mode, content) => apiRpc("session.prompt", { sessionId, mode, content }, 120_000);
+	const promptImage = (sessionId, mode, content) => apiRpc("session.prompt", { sessionId, mode, content });
 	const imageReleasesInFlight = new Set(); // 正在经 session.prompt 投递的持存图片消息 id
 	/** agent 空闲 → 释放持存消息（按发出时序 followup，新轮次执行；图片走 prompt）。
 	 *  v3.1.5 S6：**逐条投递成功才移除**。此前是先把整队清空并落盘、再逐条投递——
@@ -930,7 +935,7 @@ export function apply(ctx, configInput) {
 				);
 			} else {
 				try {
-					const message = createUserMessage({ content: [{ type: "text", text: h.text }], source: h.via === "wrist" ? { kind: "user", via: "wrist" } : { kind: "user" } }); if (h.via === "wrist") markWristMessage(message.id); // T-107
+					const message = createUserMessage({ content: [{ type: "text", text: h.text }], source: h.via === "wrist" ? { kind: "user", via: "wrist" } : { kind: "user" } }); if (h.via === "wrist") markWristMessage(message.id, h); // T-107, T-148
 					agent.followup(message);
 				} catch (err) {
 					ctx.logger.warn(`mobile-remote: 释放排队消息失败，保留待下次(${sessionId}): ${err?.message ?? err}`);
@@ -1379,25 +1384,11 @@ export function apply(ctx, configInput) {
 			ctx.logger.info?.(`mobile-remote: 安静时段，跳过 ${kind} 推送（${sessionId}）`);
 			return false;
 		}
-		// 标题：minimal 模式只给会话短码（不把会话标题外送），
-		// 否则用三段式润色过的角色口吻标题。detail 里可能含路径，标题不带它。
-		const headline = notifyHeadline({
-			kind,
-			title: pushMinimal ? "" : title,
-			shortId,
-		});
-		// 正文：三段式（做了什么 / 要你知道 / 下一步）。minimal 模式仍不带 detail——
-		// 第三方通道是外送面，内核原文只留在服务端日志。
-		const body = notifyBody({
-			kind,
-			title: "",
-			detail: pushMinimal ? "" : redactPathText(detail),
-		});
-		// 兜底：极端情况下文案层返回空串，退回旧标签，绝不让通知变成空白一条。
-		const safeHeadline = headline.trim() === "" ? kindLabel : headline;
-		const redactedTitle = safeHeadline;
-		const redactedDetail = body.trim() === "" ? redactPathText(detail) : body;
-		let delivered = toPhone ? await phonePush.notify({ kind: PHONE_PUSH_KINDS[kind], title: redactedTitle, body: redactedDetail, sid: sessionId, ask }).catch(() => 0) : 0;
+		// 标题：minimal 模式只给会话短码（不把会话标题外送）；正文三段式，minimal 不带 detail（第三方通道是外送面）。
+		// T-183: written in each phone's language (lib/push-copy.js); the PC-side channels use the newest phone's.
+		const copy = pushCopy({ kind, risk: ask?.risk, title: pushMinimal ? "" : title, shortId, detail: pushMinimal ? "" : redactPathText(detail), kindLabel, fallback: redactPathText(detail) });
+		const { title: redactedTitle, body: redactedDetail } = copy(phonePush.lang);
+		let delivered = toPhone ? await phonePush.notify({ kind: PHONE_PUSH_KINDS[kind], title: redactedTitle, body: redactedDetail, copy, sid: sessionId, ask }).catch(() => 0) : 0;
 		for (const target of config.pushUrls) {
 			// 通道协议不变：仍传 kindLabel 作为「事件类型」，只是标题/正文换成人话。
 			const outcome = await pushTracked(target, kind, kindLabel, redactedTitle, redactedDetail, sessionId);
@@ -1417,11 +1408,13 @@ export function apply(ctx, configInput) {
 	// 走两条通道都会触发 needs-answer，避免通知中心出现同事件两条。
 	const lastNeedsAnswerAt = new Map(); // sessionId -> last notify time
 	const NEEDS_ANSWER_DEDUP_MS = 10_000;
-	const notifyNeedsAnswer = (sessionId, detail, ask, title) => { // title: a Hub session's (DSH looks its own up)
+	const notifyNeedsAnswer = (sessionId, detail, ask, title, dedupId) => { // title: a Hub session's (DSH looks its own up)
 		const now = Date.now();
-		const last = lastNeedsAnswerAt.get(sessionId) ?? 0;
+		const dedupKey = dedupId ? `${sessionId}:${dedupId}` : sessionId;
+		const last = lastNeedsAnswerAt.get(dedupKey) ?? 0;
 		if (now - last < NEEDS_ANSWER_DEDUP_MS) return false; // 已发过，跳过
-		lastNeedsAnswerAt.set(sessionId, now);
+		lastNeedsAnswerAt.set(dedupKey, now);
+		if (lastNeedsAnswerAt.size > 1024) lastNeedsAnswerAt.delete(lastNeedsAnswerAt.keys().next().value);
 		// v3.1.5 S4：pushNotification 是 async（内部会 await 4s 等标题落地）——不 await 就必须挂
 		// catch：rejection 默认是 unhandledRejection，会把宿主进程打崩（服务端复核 F2）。
 		void pushNotification(sessionId, "needs-answer", detail).catch((err) => {
@@ -1692,10 +1685,9 @@ export function apply(ctx, configInput) {
 			}
 		}
 	};
-	const plainLan = createPlainLanPolicy({ mode: config.lanBridge?.plainToken, dir: STATE_DIR, tokenGenerated: tokenInfo.generated === true, relayPaired: () => relay?.devices?.list?.().length ?? 0, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) }); // audit 2026-12-02: the plaintext LAN token
-	const wristSeen = createWristSeen(); /* T-107 review: wrist reply ids seen by /api/send or the relay answer */ const phonePush = createPhonePush({ dir: STATE_DIR, endpoint: workerEndpoint(config), pcName: () => config.relay?.name || hostname(), reply: () => { try { return replyTarget(relay); } catch { return null; } }, deviceOf: relayPeerOf, logger: ctx.logger }); /* T-42, T-35 */ const phoneActions = createPhoneActions({ ctx, broadcast, phoneConnected: () => connections.size > 0, pcName: config.relay?.name, canPush: () => phonePush.active && !appInForeground(), onRequest: (f) => void phonePush.notify({ kind: "phone-action", ...phoneActionText(f), sid: f.sessionId, ask: { type: "phone-action", id: f.id } }).catch(() => 0) }); const liveActivity = attachLiveActivity({ ctx, config, agentSessionId: (a) => agentSessionId(a), sessionTitleOf: (s) => sessionTitleOf(s), pending: () => [...pendingApprovals.values(), ...pendingQuestions.values()], deviceOf: relayPeerOf }); // T-36
-	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); const screenControl = createScreenControl({ ctx, pcName: config.relay?.name, deviceKind: (req) => { const id = relayPeerOf(req); return id === null ? "phone" : (relay?.devices?.kindOf?.(id) ?? "nobody"); } }); /* audit F6: paired phones only */ const optionalFeatures = () => [...phoneActions.features(), ...screenControl.features(), ...(agentHub.discussionEnabled ? ["roundtable"] : [])]; const turnResults = createTurnTracker({ broadcast: (frame) => { if (!agentHub.broadcastTurnResult?.(frame)) broadcast(frame); }, enabled: () => config.turnResult?.enabled !== false, active: () => connections.size > 0 || phonePush.active, workspaces: () => { try { return (ctx.get("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } }, logger: ctx.logger }); const onTurnEvent = dshEventAdapter(turnResults, { blocksToText }); if (config.turnResult?.enabled !== false) { const off = registerFeature("turn-result"); ctx.effect(() => off); } // T-52: tools from this PC to the phone's Toolbox tab; T-99: screen control, only for a phone that announced `x-dsh-screen-control` (the site APK); T-104: the result card
-	const agentHub = createAgentHub({ ctx, config, readJson, error, connections, relayPeerOf, relay: () => relay, dshDefaults: async () => (await apiRpc("session.models", {}))?.default, turnResults, onAsk: (a) => notifyAskDeferred(a.sessionId, a.isPending, () => a.kind === "approval" ? notifyNeedsAnswer(a.sessionId, `审批请求：${typeof a.toolName === "string" && a.toolName ? a.toolName : "工具"} 需要授权`, { type: "approval", id: a.id }, a.title || a.agent) : notifyNeedsAnswer(a.sessionId, "agent 正在等待你的回答", undefined, a.title || a.agent)) }); ctx.effect(() => () => agentHub.dispose()); hubForKeepAwake = agentHub; // R5: off unless agentHub.enabled
+	const wristSeen = createWristSeen(); /* T-107: wrist reply ids already seen */ const phonePush = createPhonePush({ dir: STATE_DIR, endpoint: workerEndpoint(config), pcName: () => config.relay?.name || hostname(), reply: () => { try { return replyTarget(relay); } catch { return null; } }, deviceOf: relayPeerOf, logger: ctx.logger }); /* T-42, T-35 */ const quota = createQuota(STATE_DIR, config, ctx, () => phonePush, () => connections.size > 0); /* T-134 */ const phoneActions = createPhoneActions({ ctx, broadcast, phoneConnected: () => connections.size > 0, pcName: config.relay?.name, canPush: () => phonePush.active && !appInForeground(), onRequest: (f) => void phonePush.notify({ kind: "phone-action", ...phoneActionText(f), copy: (l) => phoneActionText(f, l), sid: f.sessionId, ask: { type: "phone-action", id: f.id } }).catch(() => 0) }); const liveActivity = attachLiveActivity({ ctx, config, agentSessionId: (a) => agentSessionId(a), sessionTitleOf: (s) => sessionTitleOf(s), pending: () => [...pendingApprovals.values(), ...pendingQuestions.values()], deviceOf: relayPeerOf, askFrame: (e) => pendingFrames.get(`a:${e.rpcId}`), hub: () => agentHub, stopSession: (sessionId) => apiRpc("session.cancel", { sessionId }), phonePush, dir: STATE_DIR, watching: () => appInForeground() }); // T-36, T-131
+	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); const screenControl = createScreenControl({ ctx, pcName: config.relay?.name, deviceKind: (req) => { const id = relayPeerOf(req); return id === null ? "phone" : (relay?.devices?.kindOf?.(id) ?? "nobody"); } }); /* audit F6: paired phones only */ const optionalFeatures = () => [...phoneActions.features(), ...screenControl.features(), ...(agentHub.discussionEnabled ? ["roundtable"] : [])]; const turnResults = createTurnTracker({ broadcast: (frame) => { if (!agentHub.broadcastTurnResult?.(frame)) broadcast(frame); }, enabled: () => config.turnResult?.enabled !== false, active: () => connections.size > 0 || phonePush.active, workspaces: () => { try { return (ctx.get("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } }, logger: ctx.logger }); const askRisk = createApprovalRisk(); const onTurnEvent = dshEventAdapter(turnResults, { blocksToText, onToolCall: askRisk.noteCall }); if (config.turnResult?.enabled !== false) { const off = registerFeature("turn-result"); ctx.effect(() => off); } // T-52: tools from this PC to the phone's Toolbox tab; T-99: screen control, only for a phone that announced `x-dsh-screen-control` (the site APK); T-104: the result card
+	const agentHub = createAgentHub({ ctx, config, usageHistory, readJson, error, connections, relayPeerOf, relay: () => relay, dshDefaults: async () => (await apiRpc("session.models", {}))?.default, turnResults, onDiscussionEvent: (n) => { void pushSend(n.kind, n.sessionId, n.title, "").catch(() => {}); }, onAsk: (a) => notifyAskDeferred(a.sessionId, a.isPending, () => a.kind === "approval" ? notifyNeedsAnswer(a.sessionId, askDetail(a.toolName), a.allowFromPush === false ? undefined : { type: "approval", id: a.id, risk: a.risk, plan: a.plan, text: a.preview }, a.title || a.agent, a.allowFromPush === false ? a.id : undefined) : notifyNeedsAnswer(a.sessionId, "agent 正在等待你的回答", undefined, a.title || a.agent)), onSettled: (a) => void phonePush.resolved(a.id) }); ctx.effect(() => () => agentHub.dispose()); hubForKeepAwake = agentHub; // R5: off unless agentHub.enabled
 	// ── v2.7 任务（jobs）视图：与 PC 端 GUI 同源（apiproxy 模式）──
 	// 内核任务注册表（ctx.jobs）按会话（agent）隔离；任务视图随 session/jobs 帧下发。
 	const jobViews = (list) =>
@@ -1855,7 +1847,7 @@ export function apply(ctx, configInput) {
 		}
 		// 会话有动静 = 标题可能变化：使该会话的标题缓存失效（活跃会话本就实时取标题，
 		// 休眠会话不受影响——它没有实时事件流）
-		titleCache.delete(session.id);
+		titleCache.delete(session.id); usageHistory.observe(session, event); // T-135
 		// v3.1.2(悬浮球反馈)：标题异步生成晚到——落地后回写刷新该会话既有通知的标题
 		if (event.type === "session/title" && typeof event.data?.title === "string" && event.data.title !== "") {
 			let changed = false;
@@ -1977,104 +1969,20 @@ export function apply(ctx, configInput) {
 		}
 	};
 
-	/**
-	 * 0.2.x（实测 0.2.1-rc.2）把 typertGateway 入口从"对象选项"改成位置参数：
-	 *   invokeRpc(endpoint, payload, signal, peer)
-	 *   dispatchRpc(endpoint, payload, signal, peer)
-	 *   openWireStream(endpoint, payload, uplink, peer, signal, control, uplinkWindow)
-	 * 并且 0.2.1 起每次调用都要带一个 **活着的** Peer 身份（内部读 `peer.signal` / `peer.principal`）：
-	 * 网关注册的进程内入口是 `connection.createPeer({ principal, interactions })`。
-	 * 0.2.0 仍由网关 `operatorPeer` 兜底，0.1.x 是两参形态，两代都不消费本插件持有的 Peer。
-	 */
-	let cachedOwnerPeer = null;
-	/**
-	 * 取本次调用使用的 Peer（**插件级单例**）。0.2.1-alpha.3 起网关不再有隐式 operator 兜底，
-	 * 而 $events/result 必须由**打开 $events 的同一个 Peer** 应答（宿主按对象身份匹配），
-	 * 所以这里按"存活"缓存，不能每次新建。没有 createPeer 的宿主（0.2.0 及更早）返回
-	 * undefined，交给网关自己的兜底——**不伪造 Peer**：身份不匹配会让结算被静默拒绝。
-	 */
-	const gatewayPeer = () => {
-		let connection;
-		try {
-			connection = ctx.get("connection");
-		} catch {
-			connection = void 0;
-		}
-		if (typeof connection?.createPeer !== "function") return undefined;
-		const live = cachedOwnerPeer !== null
-			&& !(cachedOwnerPeer.signal instanceof AbortSignal && cachedOwnerPeer.signal.aborted);
-		if (live) return cachedOwnerPeer;
-		try {
-			cachedOwnerPeer = connection.createPeer({ principal: { kind: "owner" }, interactions: "answer" });
-			return cachedOwnerPeer;
-		} catch (err) {
-			cachedOwnerPeer = null;
-			ctx.logger.warn?.(`mobile-remote: connection.createPeer 失败（${err?.message ?? err}）——0.2.1+ 的网关调用会失败；诊断 gateway.eventsPeer 可归因`);
-			return undefined;
-		}
-	};
-	// 卸载时释放 Peer scope，避免随重连/重载累积
-	ctx.effect(() => () => {
-		const peer = cachedOwnerPeer;
-		cachedOwnerPeer = null;
-		try {
-			Promise.resolve(peer?.dispose?.()).catch(() => {});
-		} catch { /* 卸载期忽略 */ }
-	});
-	/** 通过 /api 桥调用 PC 端 Remote（与浏览器 GUI 同一 HTTP 协议，loopback 在信任围栏内）。 */
-	const apiRpc = async (method, payload, timeoutMs = 15000) => {
-		// 进程内 @Remote 网关优先：0.1.2-rc.1 起桌面版对 /api HTTP 通道加了
-		// 浏览器访问门禁 + 会话 Cookie 鉴权（插件 fetch 必 403，见 desktop-browser-access）；
-		// 网关与插件同宿主 ctx，invokeRpc 直通服务层，无传输层鉴权问题。
-		let gateway;
-		try {
-			gateway = ctx.get("typertGateway");
-		} catch {
-			gateway = void 0;
-		}
-		if (gateway && typeof gateway.invokeRpc === "function") {
-			// 0.2.x 位置参数形态形参 ≥3；0.1.x 是 (endpoint, options) 两参
-			const modernGateway = gateway.invokeRpc.length >= 3;
-			const peer = modernGateway ? gatewayPeer() : void 0;
-			const endpoint = RPC_ENDPOINT_RENAMES[method] ?? method.replace(".", "/");
-			const adapted = RPC_PAYLOAD_ADAPTER[method]?.(payload) ?? { request: payload };
-			if (RPC_STREAM_METHODS.has(method)) {
-				// 基线流（session/control 等）：首帧即基线快照，取完即断
-				const [namespace, name] = endpoint.split("/");
-				const abort = new AbortController();
-				const request = { namespace, method: name, args: adapted, signal: abort.signal };
-				const stream = await gateway.stream(modernGateway ? { ...request, peer } : request);
-				const iter = stream[Symbol.asyncIterator]();
-				const first = await iter.next();
-				abort.abort();
-				return first?.value;
-			}
-			const full = modernGateway
-				? await gateway.invokeRpc(endpoint, { args: adapted }, peer?.signal, peer)
-				: await gateway.invokeRpc(endpoint, { args: adapted });
-			if (full?.ok === true) return full.value;
-			const e = new Error(full?.error?.message ?? `${method} failed`);
-			e.status = 400;
-			e.code = full?.error?.code;
-			throw e;
-		}
-		const port = ctx.webServer.port;
-		const response = await fetch(`http://127.0.0.1:${port}/api/${method}`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ type: "client-request", rpcId: randomUUID(), method, payload }),
-			signal: AbortSignal.timeout(timeoutMs),
-		});
-		if (!response.ok) throw Object.assign(new Error(`rpc transport failed: HTTP ${response.status}`), { status: 502 });
-		const full = await response.json();
-		if (!full?.result?.ok) {
-			// v2.7.2：错误带上内核 code（如 queue-item-not-found / steer-unavailable），供客户端区分处理
-			const e = new Error(full?.result?.error?.message ?? `${method} failed`);
-			e.status = 400;
-			e.code = full?.result?.error?.code;
-			throw e;
-		}
-		return full.result.value;
+	/** T-51: every DSH call goes through the public gateway contract, see createHostGateway in ./rpc-adapter.js. */
+	const hostGateway = createHostGateway(ctx);
+	ctx.effect(() => () => hostGateway.dispose());
+	/** 手机 API 方法 → 内核 Remote 端点（改名 / 载荷适配见 ./rpc-adapter.js）。 */
+	const apiRpc = async (method, payload) => {
+		const endpoint = RPC_ENDPOINT_RENAMES[method] ?? method.replace(".", "/");
+		const adapted = RPC_PAYLOAD_ADAPTER[method]?.(payload) ?? { request: payload };
+		if (!RPC_STREAM_METHODS.has(method)) return hostGateway.invoke(endpoint, adapted);
+		// 基线流（session/control 等）：首帧即基线快照，取完即断
+		const abort = new AbortController();
+		const stream = await hostGateway.stream(endpoint, adapted, { signal: abort.signal });
+		const first = await stream[Symbol.asyncIterator]().next();
+		abort.abort();
+		return first?.value;
 	};
 	/** 用户消息 content blocks → 预览文本（队列视图显示用；对齐 PC 端 previewOf 语义）。 */
 	const messageTextOf = (msg) => {
@@ -2471,8 +2379,7 @@ export function apply(ctx, configInput) {
 		get bodyError() { return bodyError; },
 		get broadcast() { return broadcast; },
 		get broadcastQueue() { return broadcastQueue; },
-		get cachedOwnerPeer() { return cachedOwnerPeer; },
-		set cachedOwnerPeer(v) { cachedOwnerPeer = v; },
+		get cachedOwnerPeer() { return hostGateway.peer; },
 		get catalogCache() { return catalogCache; },
 		set catalogCache(v) { catalogCache = v; },
 		get config() { return config; },
@@ -2494,7 +2401,8 @@ export function apply(ctx, configInput) {
 		get finishApproval() { return finishApproval; },
 		get finishQuestion() { return finishQuestion; },
 		get firstAgent() { return firstAgent; },
-		get gatewayPeer() { return gatewayPeer; },
+		get gatewayPeer() { return hostGateway.ownerPeer; },
+		get hostGateway() { return hostGateway; },
 		get getMemoryStore() { return getMemoryStore; },
 		get gitRead() { return gitRead; },
 		get handleMemory() { return handleMemory; },
@@ -2505,7 +2413,7 @@ export function apply(ctx, configInput) {
 		get heldQueue() { return heldQueue; },
 		get ipv4Addresses() { return ipv4Addresses; },
 		get jobViews() { return jobViews; },
-		get keepAwake() { return keepAwake; },
+		get keepAwake() { return keepAwake; }, get quota() { return quota; }, get usageHistory() { return usageHistory; },
 		get lanBridgeListening() { return lanBridgeListening; },
 		set lanBridgeListening(v) { lanBridgeListening = v; },
 		get lanEnabled() { return lanEnabled; },
@@ -2601,6 +2509,9 @@ export function apply(ctx, configInput) {
 				// v3.1.5 S9：经 LAN 桥转发的请求，socket 恒为回环——必须用有效来源 IP 计数，
 				// 否则所有手机共用一个限流桶（他人失败 10 次就能把合法用户锁在 429 之外）。
 				const ip = clientIpOf(req);
+				// D44 / T-127: a token-bearing request from another device that did not come through a Noise session (relay or
+				// /v1/lan) carries the token in clear. Refused before the token is checked, so it is never accepted or confirmed.
+				if (relayPeerOf(req) === null && !isLoopback(ip)) return error(res, 403, "lan-encrypted-required", PLAIN_REFUSED_DETAIL);
 				if (rateBlocked(ip)) {
 					sendJson(
 						res,
@@ -2616,10 +2527,6 @@ export function apply(ctx, configInput) {
 					return;
 				}
 				rateReset(ip);
-				if (relayPeerOf(req) === null && !isLoopback(ip)) { // the token in clear from another device (lib/lan-plaintext.js)
-					if (plainLan.check(rest, { encrypted: lanNoiseUrls().length > 0 })) return error(res, 403, "lan-encrypted-required", PLAIN_REFUSED_DETAIL);
-					plainLan.noteAccepted();
-				}
 			} else {
 				// T-03 (E6): auth is off only when the server is loopback-only (effectiveAuthSetting),
 				// so anything that is not plainly this computer means that assumption broke: another
@@ -2713,25 +2620,22 @@ export function apply(ctx, configInput) {
 		error.code = code;
 		return error;
 	};
-	/** 结算回执：与浏览器 GUI 完全相同的 $events/result 通道（网关 dispatchRpc 拦截解析）。 */
-	const postEventsValue = async (eventId, value) => {
+	/** 结算回执：与浏览器 GUI 完全相同的 $events/result 通道（T-51：经 connection 的共享 /api 处理器，由网关拦截解析）。 */
+	const postEventsOutcome = async (eventId, outcome, what) => {
 		try {
-			const gateway = ctx.get("typertGateway");
-			if (!gateway || typeof gateway.dispatchRpc !== "function" || !eventsState.clientId) return false;
-			const args = { clientId: eventsState.clientId, eventId, outcome: { kind: "result", value } };
-			const full = gateway.dispatchRpc.length >= 3
-				? await gateway.dispatchRpc("$events/result", { args }, void 0, eventsState.peer)
-				: await gateway.dispatchRpc("$events/result", { args });
+			if (!eventsState.clientId) return false;
+			const full = await hostGateway.answerEvent({ clientId: eventsState.clientId, eventId, outcome }, eventsState.peer);
 			if (full?.ok !== true) {
-				ctx.logger.warn?.(`mobile-remote: $events/result 结算失败（${eventId} → ${full?.error?.code ?? "unknown"}）`);
+				ctx.logger.warn?.(`mobile-remote: $events/result ${what}失败（${eventId} → ${full?.error?.code ?? "unknown"}）`);
 				return false;
 			}
 			return true;
 		} catch (err) {
-			ctx.logger.warn?.(`mobile-remote: $events/result 结算异常（${eventId}）：${err?.message ?? err}`);
+			ctx.logger.warn?.(`mobile-remote: $events/result ${what}异常（${eventId}）：${err?.message ?? err}`);
 			return false;
 		}
 	};
+	const postEventsValue = (eventId, value) => postEventsOutcome(eventId, { kind: "result", value }, "结算");
 	/**
 	 * v3.1.5（PR #11 P0）：问询的"取消/超时/对端已答"必须走 rejection，**不能**再送
 	 * `{ kind: "result", value: null }`。网关 `parseRemoteEventResult` 接受 null
@@ -2747,22 +2651,7 @@ export function apply(ctx, configInput) {
 			? reason.message
 			: "the user cancelled ask_user_question";
 		const code = typeof reason?.code === "string" && reason.code !== "" ? reason.code : "ASK_CANCELLED";
-		try {
-			const gateway = ctx.get("typertGateway");
-			if (!gateway || typeof gateway.dispatchRpc !== "function" || !eventsState.clientId) return false;
-			const args = { clientId: eventsState.clientId, eventId, outcome: { kind: "rejected", error: { name, message, code } } };
-			const full = gateway.dispatchRpc.length >= 3
-				? await gateway.dispatchRpc("$events/result", { args }, void 0, eventsState.peer)
-				: await gateway.dispatchRpc("$events/result", { args });
-			if (full?.ok !== true) {
-				ctx.logger.warn?.(`mobile-remote: $events/result 拒绝回执失败（${eventId} → ${full?.error?.code ?? "unknown"}）`);
-				return false;
-			}
-			return true;
-		} catch (err) {
-			ctx.logger.warn?.(`mobile-remote: $events/result 拒绝回执异常（${eventId}）：${err?.message ?? err}`);
-			return false;
-		}
+		return postEventsOutcome(eventId, { kind: "rejected", error: { name, message, code } }, "拒绝回执");
 	};
 	// 结算 = 广播 resolved 帧（其它手机端收卡，v3.1.2 只结算不广播、超时后卡片残留）
 	// + 瀑布落值/网关回执。所有路径先删条目再结算 → 幂等（先答/超时/取消/对端结算并发安全）。
@@ -2775,6 +2664,7 @@ export function apply(ctx, configInput) {
 		if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
 		ctx.logger.info?.(`mobile-remote: approval/request 结算（${entry.phoneId} → ${outcome}）`);
 		broadcast({ type: "mobile/frame", frame: { type: "approval/resolved", approvalId: entry.phoneId, rpcId: entry.rpcId, sessionId: entry.sessionId, outcome } });
+		void phonePush.resolved(entry.phoneId); // T-130 (2)
 		entry.settle(outcome);
 		return true;
 	};
@@ -2814,14 +2704,14 @@ export function apply(ctx, configInput) {
 			if (!pendingApprovals.has(entry.phoneId) && !pendingQuestions.has(entry.phoneId)) return;
 			pendingApprovals.delete(entry.phoneId);
 			pendingQuestions.delete(entry.phoneId);
+			void phonePush.resolved(entry.phoneId); // T-130 (2)
 			dropAskReplay(prefix, entry);
 			ctx.logger.info?.(`mobile-remote: 离线待答条目到期清理（${entry.phoneId}，不结算）`);
 		}, OFFLINE_PENDING_TTL_MS);
 		timer.unref?.();
 		entry.timer = timer;
 	};
-	const notifyAsk = (sessionId, req, id) => // id: the approval the lock screen may answer (T-35)
-		notifyNeedsAnswer(sessionId, `审批请求：${typeof req?.toolName === "string" && req.toolName ? req.toolName : "工具"} 需要授权`, id ? { type: "approval", id } : undefined);
+	const notifyAsk = (sessionId, f) => notifyNeedsAnswer(sessionId, askDetail(f.toolName), { type: "approval", id: f.approvalId, risk: f.risk, text: f.preview }); // T-35, T-132, D76
 	const notifyQuestion = (sessionId) => notifyNeedsAnswer(sessionId, "agent 正在等待你的回答");
 
 	// 手机独占接管（mobile 模式 / both 无网关降级）：挂起瀑布，手机 /respond 结算，
@@ -2847,14 +2737,11 @@ export function apply(ctx, configInput) {
 			ctx.logger.warn?.(`mobile-remote: approval/request 手机超时未应答 → unavailable（${phoneKey}）`);
 			finishApproval(entry, "unavailable");
 		});
-		const requested = {
-			type: "approval/requested", rpcId: entry.rpcId, sessionId, approvalId: phoneKey,
-			toolName: req?.toolName, callId: req?.callId, reason: req?.reason,
-		};
+		const requested = askRisk.frame(entry.rpcId, sessionId, phoneKey, req); // T-132: with its risk
 		// v3.1.4（issue #14）：接管期间手机断线重连也能拿回卡片（与 $events 路径同一契约）
 		putAskReplay("a", entry, requested);
 		broadcast({ type: "mobile/frame", frame: requested });
-		notifyAskDeferred(sessionId, () => pendingApprovals.has(phoneKey), () => notifyAsk(sessionId, req, phoneKey));
+		notifyAskDeferred(sessionId, () => pendingApprovals.has(phoneKey), () => notifyAsk(sessionId, requested));
 		return { held, entry };
 	};
 	const holdQuestion = (req, sessionId) => {
@@ -2924,10 +2811,7 @@ export function apply(ctx, configInput) {
 				settle: (outcome) => void postEventsValue(eventId, outcome),
 			};
 			pendingApprovals.set(phoneKey, entry);
-			const requested = {
-				type: "approval/requested", rpcId: eventId, sessionId, approvalId: phoneKey,
-				toolName: request?.toolName, callId: request?.callId, reason: request?.reason,
-			};
+			const requested = askRisk.frame(eventId, sessionId, phoneKey, request); // T-132
 			putAskReplay("a", entry, requested); // 离线期间挂起 → 手机重连时由 connect() 回放
 			if (phoneOnline) {
 				armTimeout(entry, () => {
@@ -2942,7 +2826,7 @@ export function apply(ctx, configInput) {
 			broadcast({ type: "mobile/frame", frame: requested });
 			// 推送与手机是否在线无关：App 关闭时这是**唯一**的提醒通道（issue #14 Bug1）。
 			// 宽限期：桌面先答/自动批准时不该再响一次。
-			notifyAskDeferred(sessionId, () => pendingApprovals.has(phoneKey), () => notifyAsk(sessionId, request, phoneKey));
+			notifyAskDeferred(sessionId, () => pendingApprovals.has(phoneKey), () => notifyAsk(sessionId, requested));
 			return;
 		}
 		if (frame.event === "user-questions/request") {
@@ -3011,13 +2895,7 @@ export function apply(ctx, configInput) {
 			const controller = new AbortController();
 			eventsAbort = controller;
 			(async () => {
-				let gateway;
-				try {
-					gateway = ctx.get("typertGateway");
-				} catch {
-					gateway = void 0;
-				}
-				if (!gateway || typeof gateway.openWireStream !== "function") {
+				if (typeof hostGateway.gateway()?.wireStream?.open !== "function") {
 					ctx.logger.info?.("mobile-remote: approvalMode=both 但宿主无 typertGateway → 按 mobile 语义降级");
 					return;
 				}
@@ -3059,14 +2937,7 @@ export function apply(ctx, configInput) {
 				let everReady = false;
 				while (!controller.signal.aborted) {
 					try {
-						// 0.2.x：openWireStream(endpoint, payload, uplink, peer, signal, control, uplinkWindow)
-						// 旧宿主只有 (endpoint, payload, signal)。uplink 必须是异步迭代器
-						// （宿主会对它调用 return()），$events 分支里只被释放、不被消费。
-						const peer = gatewayPeer();
-						const emptyUplink = (async function* emptyUplink() {})();
-						const stream = gateway.openWireStream.length >= 6
-							? await gateway.openWireStream("$events", { args: {} }, emptyUplink, peer, controller.signal, new AbortController())
-							: await gateway.openWireStream("$events", { args: {} }, controller.signal);
+						const { stream, peer } = await hostGateway.openEvents(controller.signal);
 						eventsState.peer = peer;
 						for await (const frame of stream) {
 							try {
@@ -3239,7 +3110,7 @@ export function apply(ctx, configInput) {
 			const demand = relayRemote
 				? createRelayDemand({ connector, devices, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) })
 				: { active: false, start() { return false; }, stop() {}, sync() { return false; }, dispose() {} };
-			relay = { identity, devices, connector, demand, offlineWatch: createOfflineWatch({ connector, devices, demand, phonePush, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) }), p2p, remote: relayRemote, urls: relayRemote ? relayUrls : [], name: config.relay?.name || hostname() }; attachPushAnswers({ connector, phonePush, room: () => relay?.identity.roomId, /* revoke swaps relay.identity (new room): audit 2026-12-02 */ approve: (id, outcome) => { const e = pendingApprovals.get(id); if (e) finishApproval(e, outcome); return Boolean(e) || agentHub.answerFromPush?.(id, outcome) === true; }, cancelPhoneAction: (id) => phoneActions.cancelFromPush(id), sendMessage: createWristSender({ ctx, resumeDormantAgent, heldQueue, heldOf, persistHeld, broadcastQueue, notify: (n) => phonePush.notify(n), seen: wristSeen, answer: answerWristQuestion, hub: () => agentHub }), logger: ctx.logger }); // T-35, T-107
+			relay = { identity, devices, connector, demand, offlineWatch: createOfflineWatch({ connector, devices, demand, phonePush, log: (m) => ctx.logger.warn?.(`mobile-remote: ${m}`) }), p2p, remote: relayRemote, urls: relayRemote ? relayUrls : [], name: config.relay?.name || hostname() }; attachPushAnswers({ connector, phonePush, room: () => relay?.identity.roomId, /* revoke swaps relay.identity (new room): audit 2026-12-02 */ approve: (id, outcome) => { const e = pendingApprovals.get(id); if (e) finishApproval(e, outcome); return Boolean(e) || agentHub.answerFromPush?.(id, outcome) === true; }, cancelPhoneAction: (id) => phoneActions.cancelFromPush(id), sendMessage: createWristSender({ ctx, resumeDormantAgent, heldQueue, heldOf, persistHeld, broadcastQueue, notify: (n) => phonePush.notify(n), seen: wristSeen, answer: answerWristQuestion, hub: () => agentHub }), card: liveActivity, logger: ctx.logger }); // T-35, T-107, T-131
 		} catch (err) {
 			ctx.logger.warn?.(`mobile-remote: 中继初始化失败，已关闭：${err?.message ?? err}`);
 		}
@@ -3625,7 +3496,10 @@ export function apply(ctx, configInput) {
 		pruneTimer.unref?.();
 		// v3.0.0（方案 A）：持存消息释放守卫——agent/status idle 与 restart 恢复之外的兜底：
 		// 每 30s 检查会话是否存在且空闲（插件重启后 agent 重载可能不再触发 idle 事件）
+		const stallWatch = createDshStallWatch({ config: () => config, logger: ctx.logger, running: runningSessions, activity: activityMap, asks: [pendingApprovals, pendingQuestions], // T-130 (1)
+			sessions: () => ctx.get("sessions"), hub: agentHub, push: pushSend, titleOf: (sid) => notifyTitle(sid, ctx.get("sessions")?.get(sid)) });
 		const heldSweepTimer = setInterval(() => {
+			void stallWatch.tick();
 			const agents = ctx.get("agents");
 			for (const sid of heldQueue.keys()) {
 				const agent = agents?.get(sid);

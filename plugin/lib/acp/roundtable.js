@@ -83,6 +83,8 @@ const memberKey = (p) => `${p.computerId ?? "local"}:${p.agentId}`;
 const member = (v) => typeof v?.agentId === "string" && AGENT_ID.test(v.agentId) &&
 	(v.computerId == null || typeof v.computerId === "string" && PEER_ID.test(v.computerId))
 	? { computerId: v.computerId ?? null, agentId: v.agentId } : null;
+/** Health states that keep an agent out of a discussion (lib/acp/agents.js); `ready` and unchecked ones may be picked. */
+const UNFIT = new Set(["not-logged-in", "not-installed", "error"]);
 const modeOf = (id) => Object.hasOwn(MODES, id) ? MODES[id] : null;
 const MAX_TURNS = 100;
 const validTurns = (n) => Number.isSafeInteger(n) && n >= 1 && n <= MAX_TURNS;
@@ -306,7 +308,7 @@ async function readPeerJson(response) {
 	return JSON.parse(text + decoder.decode());
 }
 
-export function createDiscussion({ ctx, config, defaults, board, catalog, switches, canSee, isPaired, processes, maxProcesses, peers, localName, ownId = () => null, phones, error, sharedGit, maxFinished = MAX_FINISHED_DISCUSSIONS }) {
+export function createDiscussion({ ctx, config, defaults, board, catalog, switches, canSee, isPaired, processes, maxProcesses, peers, localName, ownId = () => null, phones, error, sharedGit, onAsk, onNotify, maxFinished = MAX_FINISHED_DISCUSSIONS }) {
 	const kept = createDiscussionStore(join(board.dir, "discussions"));
 	const runs = new Map(board.discussionRows().map((rows) => {
 		const id = rows.find((r) => RUN_ID.test(r.sessionId ?? ""))?.sessionId;
@@ -357,7 +359,24 @@ export function createDiscussion({ ctx, config, defaults, board, catalog, switch
 			proposal, approvedPlan: status === "approved" ? proposal : null, ...(run.execution ? { execution: run.execution } : {}) };
 	};
 	const view = (run) => ({ ...state(run), messages: run.messages });
-	const emit = (run) => phones({ type: "discussion/status", discussion: state(run) });
+	const emit = (run) => {
+		phones({ type: "discussion/status", discussion: state(run) });
+		const execution = run.execution?.status;
+		const kind = run.approval ? "approval" : run.status === "paused" ? "needs-answer"
+			: run.status === "failed" || execution === "failed" || execution === "pr-failed" ? "failed"
+			: ["finished", "pr-opened", "pr-denied"].includes(execution) || (run.status === "approved" && !execution) ? "completed" : null;
+		if (!kind) { run.lastNotice = null; return; }
+		const key = `${kind}:${run.approval?.approvalId ?? execution ?? run.status}`;
+		if (run.lastNotice === key) return;
+		run.lastNotice = key;
+		try {
+			if (kind === "approval") {
+				const id = run.approval.approvalId;
+				onAsk?.({ sessionId: run.id, title: run.title, kind, id, toolName: run.approval.toolName,
+					allowFromPush: false, isPending: () => !disposed && run.approval?.approvalId === id });
+			} else onNotify?.({ sessionId: run.id, title: run.title, kind });
+		} catch (err) { ctx.logger?.warn?.(`discussion notification failed: ${err?.name ?? "error"}`); }
+	};
 	const approvalFrame = (frame) => phones({ type: "mobile/frame", frame });
 	const gitExecution = createGitExecution({
 		options: sharedGit, agent: localTurn, visible, isPaired, exchange: remoteGit, emit,
@@ -378,21 +397,23 @@ export function createDiscussion({ ctx, config, defaults, board, catalog, switch
 
 	/**
 	 * `levels`: what the user may let the agent see (`selected` stays false: nobody joins unless the user picks it). `granted`: levels the phone
-	 * already allowed [device] (a computer asking). `state: "not-logged-in"` when the last check here found it so (F2: the phone greys it out);
-	 * no new check is started for the listing.
+	 * already allowed [device] (a computer asking). `state` (+ `detail`) when the last check here found it unable to take part (F2, T-95 a:
+	 * the phone greys it out with the reason). The listing answers from the last results; [probe] (the launch page reading the list) also
+	 * starts the checks that are missing or stale, in the background: the open page reads the list again every few seconds (F4).
 	 */
-	async function localAgents(device) {
+	async function localAgents(device, probe = false) {
 		const all = await catalog.list({ check: () => false, cached: true });
+		if (probe && !disposed) catalog.list({ check: visible }).catch(() => {});
 		return [{ id: DSH_AGENT_ID, name: "DSH" }, ...all].filter((a) => visible(a.id)).map((a) => ({
 			id: a.id, name: a.name, selected: false, mode: modeOf(a.id), levels: modeOf(a.id) ? levelsOf(a.id) : [],
-			...a.state === "not-logged-in" ? { state: a.state } : {},
+			...UNFIT.has(a.state) ? { state: a.state, ...a.detail ? { detail: a.detail } : {} } : {},
 			...device?.id ? { granted: grantedTo(device.id, a.id) } : {},
 		}));
 	}
 	/** Every computer of a discussion: this one first (`ownId`: what other computers call it, F1); [localOnly] asks no other computer. */
-	async function computers(localOnly = false) {
+	async function computers(localOnly = false, probe = false) {
 		return Promise.all([
-			localAgents().then((agents) => ({ id: null, ownId: ownId(), name: localName(), connected: true, agents })),
+			localAgents(undefined, probe).then((agents) => ({ id: null, ownId: ownId(), name: localName(), connected: true, agents })),
 			...(localOnly ? [] : peers().list()).map(async (p) => {
 				const link = acquireLink(p.id);
 				try {
@@ -806,7 +827,7 @@ export function createDiscussion({ ctx, config, defaults, board, catalog, switch
 				watchLine(res, { agents: agents.filter((a) => visible(a.id)).map((a) => a.id) });
 				return;
 			}
-			return sendJson(res, 200, { ok: true, agents: await localAgents(device) });
+			return sendJson(res, 200, { ok: true, agents: await localAgents(device, true) });
 		}
 		if (method !== "POST") return error(res, 405, "method-not-allowed");
 		const { agentId, prompt, level = SAFEST } = await bodyOf(req);
@@ -878,7 +899,7 @@ export function createDiscussion({ ctx, config, defaults, board, catalog, switch
 				if (sub === PATH && method === "POST") return sendJson(res, 202, { ok: true, discussion: view(await start(await bodyOf(req), device)) });
 				if (sub === PATH && isReading(method)) return sendJson(res, 200, { ok: true, discussions: [...runs.values()].map(state) });
 				if (sub === `${PATH}/participants` && isReading(method)) {
-					const groups = await computers(url.searchParams.get("local") === "1");
+					const groups = await computers(url.searchParams.get("local") === "1", true);
 					const count = Number(url.searchParams.get("count")) || 1;
 					const recommendedTurns = recommendation(count);
 					const maxTurns = Number(url.searchParams.get("maxTurns"));

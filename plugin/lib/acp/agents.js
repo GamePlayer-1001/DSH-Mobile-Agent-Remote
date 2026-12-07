@@ -189,6 +189,14 @@ export function createAgentCatalog({
 			const h = health.get(id);
 			health.set(id, { ...(h ?? {}), state: "not-logged-in", at: now() });
 		},
+		/** The Hub could not start it for a session (`exited` / `timeout`): shown as `error` with that reason. */
+		markFailed(id, detail) {
+			health.set(id, { ...(health.get(id) ?? {}), state: "error", detail, at: now() });
+		},
+		/** It started after all: a failure marked above is forgotten (the next list checks it again). */
+		markStarted(id) {
+			if (health.get(id)?.state === "error") health.delete(id);
+		},
 		forgetHealth(id) {
 			if (id === undefined) health.clear();
 			else health.delete(id);

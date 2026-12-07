@@ -7,7 +7,8 @@
  *   3. 握手消息 1 里的静态公钥交给 DeviceStore 核对（已配对 / 带有效一次性配对码）→ 不认识就踢掉，**不回应**；
  *   4. 通过后告诉中继 `verified`（解除未确认限额），之后的传输消息解密后交给 MuxSession → serve() 回放给本机 HTTP。
  *
- * 防重放：握手之后 15 秒内必须收到一条能解密的传输数据，否则踢掉——重放者拿不到会话密钥，发不出来。
+ * 防重放：本次运行里收过的握手消息 1（按临时公钥记）再来一次直接拒绝，不占会话名额（T-141）；握手之后 15 秒内还必须
+ * 收到一条能解密的传输数据，否则踢掉——重放者拿不到会话密钥，发不出来（重启后记录清空，靠这一条）。
  *
  * 协议卫生（T-12）
  *   · 接满了（会话数到上限）告诉中继 `kick{why:"busy"}`：手机收到的是 4430「电脑忙，稍后重试」，
@@ -29,11 +30,9 @@
  * 配对码被忽略）；之后这条会话只收发 SIGNAL 帧（见 ./signal.js），不回放任何 HTTP。上层（T-43）用
  * `onSignal(handler)` 收消息、`sendSignal(deviceId, msg)` 回消息；信令会话不顶替同一台设备的普通会话。
  *
- * 待命会话（standby）：握手负载里 `mode:"standby"`。手机把一条收费的中继会话留作快路径（局域网 / P2P）背后的热备：
- * 认证与普通会话完全相同（不认识的设备照样踢掉，配对码被忽略），也是完整的请求会话（回放 HTTP）；但它
- * 不顶替别的会话，也不被别的会话顶替；同一台设备只留一条待命（新待命只顶替旧待命，4409）。
- * 手机在它上面发第一个请求时它转正（standby 清除），之后和普通会话一样，顶替同一台设备更旧的**非待命**会话——
- * 这就是快路径断掉后的切换。status() 的 `phones` 不数待命会话（没有待命时数字与以前完全一样），`standby` 单独数。
+ * The warm relay session behind a faster path is a live-upgrade root (handshake `liveUpgrade:1`, no mode): it replaces
+ * nobody until its first request (#promote). The older `mode:"standby"` session, which no released app ever opened,
+ * was removed (T-44); a payload still saying it is an ordinary session.
  *
  * Bulk session (T-48, handshake `mode:"bulk"`): a second request session from the same phone, for large transfers
  * (file downloads, previews) over another relay while its main session stays where it is (chat on the Hong Kong
@@ -47,6 +46,7 @@ import { MuxError, MuxSession, RST } from "./mux.js";
 import { NoiseResponder } from "./noise.js";
 import { SIGNAL_BUDGET, decodeSignal, encodeSignal } from "./signal.js";
 import { HostLiveUpgrade, liveControl } from "./live-upgrade.js";
+import { trimTrailingSlashes } from "../trim-slashes.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -56,6 +56,13 @@ export const AUTH_CONTEXT = "dsh-relay-host-v1";
 /** What this PC tells the relay it can do (`/v1/host/<room>?caps=…`, a comma list). */
 /** `push` (T-35): the relay may hand this PC lock-screen answers (`{t:"answer", d}`, a box only the paired phone seals). */
 export const HOST_CAPS = Object.freeze(["signal", "push"]);
+/**
+ * T-141: how many accepted first handshake messages are remembered (by their ephemeral key). Only a paired device or
+ * a valid pairing code adds one, so strangers cannot push old entries out. In memory: a restart forgets them, and a
+ * message replayed then is held to the first-frame deadline as before.
+ */
+export const SEEN_HANDSHAKES = 4096;
+
 /** A lock-screen answer box is at most this many characters: the relay's ANSWER_MAX_CHARS (relay/hub.js, audit F1). */
 export const MAX_ANSWER_CHARS = 4800;
 
@@ -74,11 +81,13 @@ export class RelayConnector {
 		this.WS = WebSocketImpl;
 		this.log = log;
 		this.timing = { ...RelayConnector.TIMING, ...timing };
-		this.links = urls.map((url) => new RelayLink(this, url.replace(/\/+$/, "")));
+		this.links = urls.map((url) => new RelayLink(this, trimTrailingSlashes(url)));
 		/** 局域网直连的会话（每条一个 DirectLink）。与中继无关：中继停着也照常接。 */
 		this.direct = new Set();
 		// Logical roots retained after their original physical transport has drained.
 		this.liveSessions = new Map();
+		/** T-141: ephemeral keys (hex) of the first handshake messages already accepted, oldest first; relay and LAN share it. */
+		this.seenHandshakes = new Set();
 		this.stopped = true;
 		this.unsubscribe = devices.onRevoke((id) => this.dropDevice(id));
 		/** onSignal() 注册的监听者（T-26）。 */
@@ -129,6 +138,11 @@ export class RelayConnector {
 		this.direct.add(link);
 		return link;
 	}
+	/** T-141: remembers an accepted first message by its ephemeral key, dropping the oldest beyond the limit. */
+	rememberHandshake(key) {
+		this.seenHandshakes.add(key);
+		if (this.seenHandshakes.size > SEEN_HANDSHAKES) this.seenHandshakes.delete(this.seenHandshakes.values().next().value);
+	}
 	/** 所有在线会话所在的连接：各条中继 + 各条局域网直连。 */
 	allLinks() {
 		return [...this.links, ...this.direct, { sessions: this.liveSessions }];
@@ -136,7 +150,7 @@ export class RelayConnector {
 	status() {
 		return this.links.map((l) => {
 			const all = [...l.sessions.values()];
-			return { url: l.url, state: l.state, since: l.since, lastError: l.lastError, phones: all.filter((s) => !s.standby && !s.bulk && (!s.candidate || s.carrierFor?.current === s)).length, standby: all.filter((s) => s.standby).length, bulk: all.filter((s) => s.bulk).length };
+			return { url: l.url, state: l.state, since: l.since, lastError: l.lastError, phones: all.filter((s) => !s.bulk && (!s.candidate || s.carrierFor?.current === s)).length, bulk: all.filter((s) => s.bulk).length };
 		});
 	}
 	/**
@@ -456,8 +470,6 @@ class GuestSession {
 		this.signal = false;
 		this.signalOpen = false;
 		this.signalIdOut = 0;
-		/** Standby (handshake mode:"standby"): replaces and is replaced by nobody until its first request promotes it. */
-		this.standby = false;
 		/** Bulk (handshake mode:"bulk", T-48): a side session for large transfers; replaces only an older bulk session. */
 		this.bulk = false;
 		this.candidate = false;
@@ -503,6 +515,11 @@ class GuestSession {
 	#handshake(bytes) {
 		const { devices, serverName } = this.link.o;
 		const { payload, rs } = this.noise.readMessage1(bytes);
+		// T-141: a phone makes a new ephemeral key for every handshake, so a repeated one is a replay. Refused before the
+		// device list is consulted: it gets no message 2, no "last seen" update and no session slot. "busy" (4430) rather
+		// than "unknown device": a phone that ever hit this would simply retry, with a new key.
+		const ephemeral = hex(this.noise.re);
+		if (this.link.o.seenHandshakes.has(ephemeral)) return this.kick("replayed handshake", "busy");
 		let info = {};
 		try {
 			info = JSON.parse(dec.decode(payload));
@@ -518,19 +535,19 @@ class GuestSession {
 			return this.kick("signal connection without signal handshake");
 		}
 		this.signal = this.relaySignal || info.mode === "signal";
-		this.standby = !this.signal && info.mode === "standby";
 		this.bulk = !this.signal && info.mode === "bulk";
 		this.candidate = !this.signal && info.mode === "candidate";
 		if (this.candidate && info.liveUpgrade !== 1) return this.kick("candidate version required");
 		// 信令 / 待命 / bulk 连接只给已经配对的设备：配对码在这里不算数（配对走普通连接）
-		const result = devices.authorize(rs, { ...(this.signal || this.standby || this.bulk || this.candidate ? { ...info, otp: undefined } : info), viaRelay: this.link.url !== "lan" });
+		const result = devices.authorize(rs, { ...(this.signal || this.bulk || this.candidate ? { ...info, otp: undefined } : info), viaRelay: this.link.url !== "lan" });
 		if (!result) return this.kick("unauthorized device"); // 不回应：别给陌生人任何东西
+		this.link.o.rememberHandshake(ephemeral); // refusals below too: a valid code replayed later must not pair
 		// 配对码有效、名单满了：码没作废。告诉手机原因（4433），电脑端日志里也写清楚。
 		if (result.refused === "full") return this.kick("设备已满：已配对的手机到了上限，配对码未作废", "full");
 		// The disk could not record the pairing (audit 2026-12-02): refuse like an unknown device, the code stays valid.
 		if (result.refused === "storage") return this.kick("配对未保存：电脑磁盘写入失败（空间不足或无权限），配对码未作废");
 		this.device = result.device;
-		const liveId = info.liveUpgrade === 1 && !this.signal && !this.standby && !this.bulk;
+		const liveId = info.liveUpgrade === 1 && !this.signal && !this.bulk;
 		const reply = this.noise.writeMessage2(enc.encode(JSON.stringify({ v: 1, ok: true, server: serverName, device: { id: result.device.id, name: result.device.name }, newlyPaired: result.newlyPaired,
 			...(liveId ? { liveUpgrade: { v: 1, candidate: this.candidate } } : {}) })));
 		this.cipherOut = reply.send;
@@ -554,7 +571,7 @@ class GuestSession {
 		this.framesOut++;
 		this.link.control({ t: "verified", c: this.connId });
 		this.state = "await-first";
-		this.link.o.log(`relay: 设备「${this.device.name}」${this.signal ? "打开信令连接" : this.standby ? "打开待命连接" : this.bulk ? "打开大文件连接" : result.newlyPaired ? "完成配对" : "已连接"}`);
+		this.link.o.log(`relay: 设备「${this.device.name}」${this.signal ? "打开信令连接" : this.bulk ? "打开大文件连接" : result.newlyPaired ? "完成配对" : "已连接"}`);
 	}
 	#sendPlain(frame) {
 		if (this.state === "closed") return;
@@ -636,23 +653,20 @@ class GuestSession {
 		if (this.candidate) return;
 		const id = this.device?.id;
 		if (!id) return;
-		// Standby: only an older standby of the same device is replaced (one per device); normal sessions stay.
-		// Bulk (T-48) likewise: one per device, and the main session and the bulk session never touch each other.
-		const standby = this.standby;
+		// Bulk (T-48): one per device, and the main session and the bulk session never touch each other.
 		for (const link of this.link.o.allLinks()) {
 			for (const other of [...link.sessions.values()]) {
 				// 信令连接与普通会话并存：一种只顶替同一种
 				// A live root that has neither asked for anything nor been upgraded may still be a losing racer: leave it.
-				if (other !== this && !other.candidate && !(other.live && !other.primaryActive && !other.live.current) && other.device?.id === id && other.signal === this.signal && other.standby === standby && other.bulk === this.bulk) other.kick("replaced by a newer connection from the same device", "replaced");
+				if (other !== this && !other.candidate && !(other.live && !other.primaryActive && !other.live.current) && other.device?.id === id && other.signal === this.signal && other.bulk === this.bulk) other.kick("replaced by a newer connection from the same device", "replaced");
 			}
 		}
 	}
 
-	/** First HTTP use activates a standby or provisional live root and replaces older active roots. */
+	/** First HTTP use activates a provisional live root and replaces older active roots. */
 	#promote() {
-		if (!this.standby && (!this.live || this.primaryActive)) return;
+		if (!this.live || this.primaryActive) return;
 		this.primaryActive = true;
-		this.standby = false;
 		this.link.o.log(`relay: 设备「${this.device.name}」开始承载请求`);
 		this.#replaceOlder();
 	}

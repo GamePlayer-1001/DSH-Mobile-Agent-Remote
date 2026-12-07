@@ -27,6 +27,9 @@ export const FEATURES = Object.freeze([
 	"live-upgrade-v1",
 	// Binary chunks, authenticated checkpoints, SHA-256 verification and idempotent commit receipts.
 	"resumable-upload",
+	// T-117: no per-file size limit on resumable uploads (staging total and free disk space only; `upload-disk-full`,
+	// `upload-too-large`). Without it the app keeps the old 48 MB limit and asks for a plugin update.
+	"large-upload",
 	// /history?compact=tools-v1: short tool previews, original event detail fetched on expansion.
 	"compact-history",
 	// Persona cards: GET/POST/DELETE /api/persona (T-31).
@@ -39,10 +42,6 @@ export const FEATURES = Object.freeze([
 	// offer / answer / ICE messages with this PC, end-to-end encrypted (lib/relay/signal.js).
 	// The direct connection itself is `p2p` (T-43), still reserved.
 	"p2p-signal",
-	// Standby guest session: the phone may keep a paid relay session open behind a faster path
-	// (`mode:"standby"` in the Noise handshake payload). It neither replaces nor is replaced by the
-	// phone's other sessions until its first request promotes it (lib/relay/connector.js).
-	"standby",
 	// Bulk guest session (T-48): `mode:"bulk"` in the Noise handshake payload opens a second request session from the
 	// same phone, for large transfers over another relay; it never replaces nor is replaced by the main one
 	// (lib/relay/connector.js). Without this feature an app must not open one: an older plugin would take it for a
@@ -81,6 +80,17 @@ export const FEATURES = Object.freeze([
 	// `/api/send` takes `via:"wrist"`, and phones that register with `wrist: true` get the reply address on
 	// "needs you" / "done" notifications too. Timeline user messages from a wrist carry `via:"wrist"`.
 	"wrist-reply",
+	// `@` file references (T-161): GET /api/file-mentions?sessionId=&q= (DSH sessions: the host's own `@file` search)
+	// and GET /api/agents/file-mentions (Agent Hub sessions), protected paths left out (lib/file-mentions.js). An
+	// agent session's message also carries each referenced file as an ACP `resource_link`.
+	"file-mentions",
+	// Terminal on the phone (T-166): /api/terminal/{setting,environment,list,create,attach,input,rename,close} over DSH's
+	// own terminal service (lib/terminal.js). Encrypted paths and paired phones only; GET /api/terminal/setting says
+	// whether this computer's switch is on (default on, D52). A DSH without the service answers 503 terminal-unavailable.
+	"terminal",
+	// D70: a resumable upload may name `folder` (an absolute folder the phone browsed to) instead of the session's
+	// workspace; protected paths stay refused (lib/resumable-upload.js). Without it the app uploads only into a session's folder.
+	"upload-to-folder",
 ]);
 
 /**
@@ -100,9 +110,22 @@ export const DYNAMIC_FEATURES = Object.freeze([
 	// frames. Listed while `agentHub.enabled` is on and `agentHub.team` is not false.
 	"agent-delegate",
 	"agent-parallel",
+	// D73: `preset: "review-together"` of POST /api/agents/handoff (several read-only reviews, then one summary), `stop`
+	// of a preset run, and per-step `state` / `pending` in its status. Listed with "agent-parallel".
+	"agent-review-together",
+	// D78: a preset run's status also carries `startedAt` / `endedAt`, each step's `doing` (its current tool call) and a
+	// reviewer's `issues`, and a finished review its `result` (the summary's text and findings, lib/acp/run-results.js).
+	// Listed with "agent-parallel"; an older app ignores the fields.
+	"agent-run-results",
 	// Result card (T-104): the `turn/result` SSE frame at the end of each turn (lib/turn-result.js). Listed only while
 	// `turnResult.enabled` is on (default on); old apps ignore the frame.
 	"turn-result",
+	// Token history (T-135): GET /api/usage/history (lib/usage-history.js). Listed only while `usageHistory.enabled` is on
+	// (default on); the data stays on this computer and goes only to the phone.
+	"usage-history",
+	// Quota per agent (T-134): GET /api/quota/agents (lib/quota/service.js), detected agents only, and 20% / 5% pushes.
+	// Listed while `quota.enabled` is on (default on).
+	"agent-quota",
 ]);
 export function registerFeature(name) {
 	if (!DYNAMIC_FEATURES.includes(name)) throw new Error(`not a dynamic feature: ${name}`);
