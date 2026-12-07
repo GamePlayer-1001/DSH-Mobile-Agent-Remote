@@ -32,20 +32,27 @@ import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync } from
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sendJson } from "../http-util.js";
+import { logAttachmentFailure, sendAttachment } from "../attachment-serve.js";
 import { AcpClient, isAuthError } from "./client.js";
 import { AGENT_ID } from "./switches.js";
 import { createTeamBridge, hintFor, stripHint, titleOf, toolText, toolsFor } from "./team.js";
 import { isProtectedFile, isProtectedPath, isStillAt, realPathOf } from "../protected-paths.js";
 import { filesOfToolCall, MAX_FILES } from "../turn-result.js";
+import { approvalPreview, classifyApproval } from "../approval-risk.js";
+import { cleanAgentCommands } from "../skill-catalog.js";
+import { folderFileMentions, resourceLinksFor } from "../file-mentions.js";
+import { APPROVE_TEXT, LOCAL_PLAN_OPTIONS, planOfPermission, planOfToolCall, planReplyText } from "./plan-review.js";
 
 /** The mode a new session gets, per agent; agents without a known ask-mode keep theirs. */
 const ASK_MODES = Object.freeze({ "claude-acp": "default", "codex-acp": "workspace-write" });
 /**
  * The only modes the phone may set, per agent: those that ask the phone before acting (findings §1, §3). Claude's
  * `auto`, `acceptEdits`, `bypassPermissions` and Codex's `agent`, `agent-full-access` act without asking, so they are
- * not here; nor is any mode of an agent we have not measured.
+ * not here; nor is any mode of an agent we have not measured. Antigravity (T-133, measured 2026-12-04 with `agy acp`
+ * 1.5.19): `default` and `plan` both asked before a command (even `ls`) and before an edit; `accept-edits` and `auto`
+ * act without asking.
  */
-export const PHONE_MODES = Object.freeze({ "claude-acp": Object.freeze(["default", "plan"]), "codex-acp": Object.freeze(["read-only", "workspace-write"]) });
+export const PHONE_MODES = Object.freeze({ "claude-acp": Object.freeze(["default", "plan"]), "codex-acp": Object.freeze(["read-only", "workspace-write"]), "antigravity-acp": Object.freeze(["default", "plan"]) });
 export const phoneMayUseMode = (agentId, mode) => typeof mode === "string" && Object.hasOwn(PHONE_MODES, agentId) && PHONE_MODES[agentId].includes(mode);
 
 const ACP_ID = new RegExp(`^acp:(${AGENT_ID.source.slice(1, -1)}):([^\\s]{1,300})$`, "i");
@@ -100,12 +107,23 @@ const MAX_TASK = 100_000;
  * (or a cancelled one) frees the pending slot but still counts in the hour; ending the session (stop-tree) ends both.
  */
 export const MAX_PENDING_DELEGATIONS = 1;
+/**
+ * The longest one `team_delegate` or `team_wait` call waits before it answers "not ready yet, call team_wait" (T-93
+ * rest, measured 2026-12-04, docs/research/acp/delegation-timeout-2026-12-04.md): Codex 0.172 ends an MCP tool call
+ * after exactly 300 s ("timed out awaiting tools/call after 300s"; the injected server cannot set
+ * `tool_timeout_sec`), and MCP progress notifications do not extend it. A phone approval plus a whole child turn often
+ * takes longer, and an answer that came after the cut was lost while the agent had moved on. 240 s leaves a minute of
+ * margin, and a long task costs one more `team_wait` round trip every 4 minutes. The sub-session's slot is not tied
+ * to the call: it is freed when the sub-session ends, and its answer waits for `team_wait` until the parent ends.
+ */
+export const DELEGATE_WAIT_MS = 240_000;
+/** Finished, not yet fetched delegation answers one parent session keeps (the oldest go first). */
+const MAX_KEPT_ANSWERS = 8;
 export const MAX_DELEGATIONS_PER_HOUR = 30;
 export const DELEGATION_WINDOW_MS = 60 * 60_000;
 /** End reasons that mean "the computer's switches took this agent out" (T-89): its task waits for another. */
 const SWITCHED_OFF = new Set(["roundtable-off", "connect-off"]);
 /** JSON for an HTTP header: an agent's file name may hold any character, a header only Latin-1. */
-const asciiJson = (v) => JSON.stringify(v).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 const grow = (cur, add) => (cur.length >= MAX_TEXT ? cur : clamp(cur + add, MAX_TEXT));
 /** All images of one session together (base64 characters); the oldest go first (audit F10). */
 const ATTACHMENT_BUDGET = 200 * 1024 * 1024;
@@ -215,12 +233,14 @@ export function contentOfAnswers(schema, answers) {
  *   maxProcesses?:number, attachmentBudget?:number, team?:{ board:import("./team.js").TeamBoard, maxDelegations?:number, delegationsPerHour?:number, now?:()=>number } }} deps
  * `team` (T-93, lib/acp/team.js): every session gets the `dsh-team` MCP server; without it, sessions get none (T-90).
  */
-export function createSessionHub({ catalog, processes, canSee, isPaired = () => true, canOpenCwd = () => true, broadcastAgent, broadcastPhones = () => {}, readJson, error, idleMs = 15 * 60_000, turnMs = MAX_TURN_MS, logger, clientFactory, now = Date.now, maxProcesses = MAX_PROCESSES, attachmentBudget = ATTACHMENT_BUDGET, attachmentTotal = ATTACHMENT_TOTAL, team = null, respondDiscussion, turnResults, configCache = null, onAsk = null }) {
+export function createSessionHub({ catalog, processes, canSee, isPaired = () => true, canOpenCwd = () => true, broadcastAgent, broadcastPhones = () => {}, readJson, error, idleMs = 15 * 60_000, turnMs = MAX_TURN_MS, logger, clientFactory, now = Date.now, maxProcesses = MAX_PROCESSES, attachmentBudget = ATTACHMENT_BUDGET, attachmentTotal = ATTACHMENT_TOTAL, team = null, respondDiscussion, turnResults, configCache = null, onAsk = null, onTurnUsage = null, onSettled = null, thumbs = () => true }) {
 	const sessions = new Map(); // hub session id -> state
 	const opening = new Map(); // hub session id -> Promise (a load in progress)
 	// The last few histories read without opening the session (their process ended at once, audit F9): kept in memory
 	// only, so that their images can still be fetched by `/attachment` for a while.
 	const recentReads = new Map(); // hub session id -> { s, at }
+	// T-167: each agent's last `available_commands_update` per folder (agent + "\n" + cwd), for its skill list.
+	const agentCommands = new Map();
 	const reading = new Map(); // device kind + hub session id -> Promise (a history read in progress)
 	const readingStates = new Set(); // the states those reads are filling (their images count in the total)
 	let computerReads = 0; // short reads (history, session list) paired computers have in progress (at most one)
@@ -257,7 +277,7 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		// (audit 2026-12-01: a Hub approval or question reached only an open stream).
 		if (!s.replaying && onAsk) {
 			try {
-				onAsk({ sessionId: s.id, agent: s.agentId, title: s.title, kind: pending === s.approvals ? "approval" : "question", id, toolName: f.toolName, isPending: () => pending.has(id) });
+				onAsk({ sessionId: s.id, agent: s.agentId, title: s.title, kind: pending === s.approvals ? "approval" : "question", id, toolName: f.toolName, risk: f.risk, ...(f.plan ? { plan: true } : {}), ...(f.preview ? { preview: f.preview } : {}), isPending: () => pending.has(id) });
 			} catch (err) {
 				logger?.warn?.(`agent-hub: lock-screen push for ${id} failed: ${err?.message ?? err}`);
 			}
@@ -321,20 +341,38 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		}
 		return images;
 	}
+	/** T-154: a `resource_link` to a local file that is not an image: path and name for the phone's file card. */
+	function fileOfContent(c) {
+		const b = c?.type === "content" ? c.content : c;
+		if (b?.type !== "resource_link" || typeof b.uri !== "string" || /^image\//.test(String(b.mimeType ?? ""))) return null;
+		let path = b.uri;
+		try {
+			if (path.startsWith("file:")) path = fileURLToPath(path);
+		} catch {
+			return null;
+		}
+		if (!isAbsolute(path) && !/^[A-Za-z]:[\\/]/.test(path)) return null;
+		return {
+			path, name: typeof b.name === "string" && b.name ? b.name : path.split(/[\\/]/).pop(),
+			...(typeof b.mimeType === "string" ? { mediaType: b.mimeType } : {}), ...(Number.isFinite(b.size) ? { size: b.size } : {}),
+		};
+	}
 
 	function flushAssistant(s) {
-		if (s.text === "" && s.reasoning === "" && s.msgImages.length === 0) return;
+		if (s.text === "" && s.reasoning === "" && s.msgImages.length === 0 && s.msgFiles.length === 0) return;
 		if (s.turnRunning && !s.replaying) turnResults?.reply({ key: s.id, text: s.text });
 		emit(s, "assistant/message", {
 			turn: s.turn, step: s.step, messageId: `${s.id}#${s.turn}.${s.step}`,
 			text: s.text, reasoningChars: s.reasoningChars,
 			...(s.reasoning ? { reasoning: s.reasoning } : {}),
 			...(s.msgImages.length ? { images: s.msgImages } : {}),
+			...(s.msgFiles.length ? { files: s.msgFiles.slice(0, 20) } : {}),
 		});
 		s.text = "";
 		s.reasoning = "";
 		s.reasoningChars = 0;
 		s.msgImages = [];
+		s.msgFiles = [];
 		s.step++;
 	}
 	function flushUser(s) {
@@ -390,6 +428,19 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		}
 	}
 
+	// The model an ACP session has selected, if the agent offers the choice (T-135 token history).
+	const modelOfOptions = (options) => Array.isArray(options) ? options.find((o) => o?.category === "model" || o?.id === "model")?.currentValue : undefined;
+	// Both ACP mode-notification forms must enforce the same phone permission boundary.
+	const modeOfOptions = (options) => Array.isArray(options) ? options.find((o) => o.category === "mode" || o.id === "mode")?.currentValue : undefined;
+	function restorePhoneMode(s, current, before) {
+		if (s.replaying || !Object.hasOwn(PHONE_MODES, s.agentId) || phoneMayUseMode(s.agentId, current) || s.client?.exited || s.endReason) return false;
+		const back = phoneMayUseMode(s.agentId, before) ? before : ASK_MODES[s.agentId];
+		applyMode(s, back).then(
+			() => broadcastAgent(s.agentId, { type: "session/context", sessionId: s.id, agent: s.agentId, configOptions: s.configOptions }),
+			() => { warn(`${s.agentId}: could not restore the permission mode; ending the session`); end(s, "mode-not-allowed"); },
+		);
+		return true;
+	}
 	/** One ACP `session/update` → frames. */
 	function onUpdate(s, u) {
 		const kind = u?.sessionUpdate;
@@ -414,7 +465,11 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 				if (c?.type === "text" && typeof c.text === "string") {
 					s.text = grow(s.text, c.text);
 					emit(s, "assistant/chunk", { turn: s.turn, step: s.step, text: clamp(c.text, 4000) });
-				} else s.msgImages.push(...imagesOfContent(s, c));
+				} else {
+					const file = fileOfContent(c);
+					if (file) s.msgFiles.push(file);
+					else s.msgImages.push(...imagesOfContent(s, c));
+				}
 				return;
 			}
 			case "agent_thought_chunk": {
@@ -446,6 +501,7 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 				if (u.kind) t.kind = u.kind;
 				s.tools.set(id, t);
 				trackTool(s, t, id, u);
+				if (!s.replaying) s.proposedPlan = planOfToolCall(u) ?? s.proposedPlan; // T-133: Antigravity's plan, asked about at the turn's end
 				if (Array.isArray(u.content)) {
 					t.text = clamp(textOf(u.content), MAX_TEXT);
 					t.images = [...(t.images ?? []), ...imagesOfContent(s, u.content)];
@@ -465,25 +521,29 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 				if (typeof u.title === "string") s.title = clamp(displayText(u.title), 200);
 				return;
 			case "current_mode_update": {
-				const before = Array.isArray(s.configOptions) ? s.configOptions.find((o) => o.category === "mode" || o.id === "mode")?.currentValue : undefined;
+				const before = modeOfOptions(s.configOptions);
 				if (Array.isArray(s.configOptions)) for (const o of s.configOptions) if (o.category === "mode" || o.id === "mode") o.currentValue = u.currentModeId;
 				// An approval option chosen on the phone ("allow always") can make the agent leave the modes that ask the phone
 				// (audit 12-01): put the session back instead of showing or keeping a mode that acts without asking.
-				if (!s.replaying && Object.hasOwn(PHONE_MODES, s.agentId) && !phoneMayUseMode(s.agentId, u.currentModeId) && !s.client?.exited && !s.endReason) {
-					const back = phoneMayUseMode(s.agentId, before) ? before : ASK_MODES[s.agentId];
-					applyMode(s, back).then(
-						() => broadcastAgent(s.agentId, { type: "session/context", sessionId: s.id, agent: s.agentId, configOptions: s.configOptions }),
-						() => { warn(`${s.agentId}: could not restore the permission mode; ending the session`); end(s, "mode-not-allowed"); },
-					);
-					return;
-				}
+				if (restorePhoneMode(s, u.currentModeId, before)) return;
 				broadcastAgent(s.agentId, { type: "session/context", sessionId: s.id, agent: s.agentId, configOptions: s.configOptions });
 				return;
 			}
-			case "config_option_update":
+			case "available_commands_update": {
+				const key = `${s.agentId}\n${s.cwd}`;
+				agentCommands.delete(key);
+				agentCommands.set(key, cleanAgentCommands(u.availableCommands));
+				while (agentCommands.size > 200) agentCommands.delete(agentCommands.keys().next().value);
+				return;
+			}
+			case "config_option_update": {
+				const before = modeOfOptions(s.configOptions);
 				if (Array.isArray(u.configOptions)) s.configOptions = u.configOptions.filter((o) => typeof o === "object" && o !== null);
+				const mode = Array.isArray(s.configOptions) ? s.configOptions.find((o) => o.category === "mode" || o.id === "mode") : undefined;
+				if (mode && restorePhoneMode(s, mode.currentValue, before)) return;
 				broadcastAgent(s.agentId, { type: "session/context", sessionId: s.id, agent: s.agentId, configOptions: s.configOptions });
 				return;
+			}
 			default:
 		}
 	}
@@ -495,6 +555,7 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		s.approvals.delete(approvalId);
 		p.resolve(result);
 		frame(s, { type: "approval/resolved", approvalId, rpcId: approvalId, outcome, ...(optionId ? { optionId } : {}) });
+		try { onSettled?.({ kind: "approval", id: approvalId }); } catch { /* T-130: clearing the phone's notice is best effort */ }
 		return true;
 	}
 	function settleQuestion(s, questionId, result) {
@@ -505,6 +566,50 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		frame(s, { type: "question/resolved", questionId, rpcId: questionId, action: result.action });
 		return true;
 	}
+	/**
+	 * T-133: an agent that asks for approval in its message (Antigravity) gets the same card, raised by the Hub once
+	 * the turn has ended. Approving leaves plan mode for the asking mode and sends the approval as the next message;
+	 * revising with words sends the words; revising without words, or a new message, leaves the session as it is.
+	 */
+	function raisePlan(s, plan) {
+		const approvalId = `${s.id}#p${++approvalSeq}`;
+		const options = LOCAL_PLAN_OPTIONS.map((o) => ({ ...o }));
+		const { summary, ...body } = plan;
+		request(s, s.approvals, approvalId, { resolve: (r) => void afterLocalPlan(s, r), options, plan: true, local: true },
+			{ type: "approval/requested", rpcId: approvalId, approvalId, toolName: "plan", callId: "", reason: clamp(summary ?? "", 500), options, plan: body });
+	}
+	async function afterLocalPlan(s, r) {
+		if (r?.outcome?.outcome !== "selected" || s.client.exited || s.endReason) return;
+		const approve = r.outcome.optionId === "implement_plan";
+		const text = approve ? r.reply || APPROVE_TEXT : r.reply;
+		if (!text) return;
+		if (approve && modeOfOptions(s.configOptions) === "plan" && phoneMayUseMode(s.agentId, "default")) {
+			try {
+				await applyMode(s, "default");
+				broadcastAgent(s.agentId, { type: "session/context", sessionId: s.id, agent: s.agentId, configOptions: s.configOptions });
+			} catch {
+				warn(`${s.agentId}: could not leave plan mode; the plan was not sent on`);
+				return;
+			}
+		}
+		if (s.client.exited || s.endReason) return;
+		if (s.turnRunning) s.planReply = text;
+		else followUp(s, text);
+	}
+	/** The phone's words after a plan answer, as the next message (shown in the timeline as the user's). */
+	function followUp(s, text) {
+		emit(s, "user/message", { messageId: `${s.id}#u${s.turn + 1}`, text: clamp(text, 2000) });
+		void runTurn(s, [{ type: "text", text }]);
+	}
+	/** The app's cancel and the lock-screen card's Stop (T-131). */
+	function cancelTurn(s) {
+		for (const c of [s, ...[...s.children].map((id) => sessions.get(id)).filter(Boolean)]) {
+			if (c.awaitingSnapshot) c.awaitingSnapshot = false;
+			else c.client.cancel(c.agentSessionId); // a cancel reaches the sub-sessions too (T-93)
+			cancelPending(c);
+		}
+	}
+
 	/** Every pending approval → `cancelled`, every question → `cancel` (cancel, switch off, revoke, end). */
 	function cancelPending(s) {
 		for (const id of [...s.approvals.keys()]) settleApproval(s, id, { outcome: { outcome: "cancelled" } }, "cancelled");
@@ -525,7 +630,23 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 			} catch {
 				reason = "";
 			}
-			request(s, s.approvals, approvalId, { resolve, options }, { type: "approval/requested", rpcId: approvalId, approvalId, toolName: clamp(String(tc.kind ?? tc.title ?? "tool"), 100), callId: String(tc.toolCallId ?? ""), reason, options });
+			// T-133: a plan to approve (Codex, Claude) travels whole, as Markdown; its words are not a command to judge.
+			const plan = planOfPermission(tc);
+			// T-132: what the call risks (force push, deleting, keys, outside the folder, network), from its own arguments.
+			let risk = null;
+			try {
+				risk = plan ? null : classifyApproval({ toolName: tc.kind ?? tc.title, args: tc.rawInput, reason: tc.title, cwd: s.cwd, locations: tc.locations });
+			} catch {
+				risk = null;
+			}
+			// D76: one line of what it runs or changes, for the lock-screen card (lib/live-activity.js cardAsk).
+			let preview = "";
+			try {
+				preview = plan ? "" : approvalPreview({ toolName: tc.kind ?? tc.title, args: tc.rawInput, reason: tc.title, locations: tc.locations });
+			} catch {
+				preview = "";
+			}
+			request(s, s.approvals, approvalId, { resolve, options, plan: Boolean(plan) }, { type: "approval/requested", rpcId: approvalId, approvalId, toolName: clamp(String(tc.kind ?? tc.title ?? "tool"), 100), callId: String(tc.toolCallId ?? ""), reason, options, ...(risk ? { risk } : {}), ...(plan ? { plan } : {}), ...(preview ? { preview } : {}) });
 		}));
 		client.handle("elicitation/create", (params) => new Promise((resolve) => {
 			if (params.mode !== "form") return resolve({ action: "decline" });
@@ -590,10 +711,13 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		try {
 			const info = await client.initialize({ capabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, elicitation: { form: {} } } });
 			if (!stillAllowed(agentId, device, client)) throw gone();
+			catalog.markStarted?.(agentId);
 			return { client, info, entry };
 		} catch (err) {
 			const revoked = Boolean(entry.endedBy) || !canSee(device.kind, agentId) || !isPaired(device);
 			client.kill();
+			// It did not start: the agent list shows it greyed with this reason (T-95 (a)) until the next health check.
+			if (!revoked && (err?.code === "exited" || err?.code === "timeout")) catalog.markFailed?.(agentId, err.code);
 			throw revoked ? gone() : err;
 		}
 	}
@@ -602,10 +726,11 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		return {
 			id: hubSessionId(agentId, agentSessionId), agentId, agentSessionId, cwd, client, info,
 			origin: device.kind === "computer" ? "computer" : "phone", deviceId: device.id ?? null,
-			seq: 0, turn: 0, step: 0, text: "", reasoning: "", reasoningChars: 0, msgImages: [], userText: "", userImages: [],
+			seq: 0, turn: 0, step: 0, text: "", reasoning: "", reasoningChars: 0, msgImages: [], msgFiles: [], userText: "", userImages: [],
 			tools: new Map(), approvals: new Map(), questions: new Map(), attachments: new Map(), attachmentSeq: 0, attachmentBytes: 0,
 			events: [], title: "", usage: null, turnRunning: false, replaying: false, idleTimer: null,
-			parentId: null, children: new Set(), teamToken: null, depth: 0, hinted: false, delegationTimes: [],
+			parentId: null, children: new Set(), teamToken: null, depth: 0, hinted: false, delegationTimes: [], delegations: new Map(),
+			proposedPlan: null, planReply: "", // T-133
 			// Every assignment is remembered per agent, for the new-session sheet (lib/acp/config-cache.js).
 			_configOptions: null,
 			get configOptions() {
@@ -642,8 +767,9 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 			return error(res, 409, "agent-not-logged-in", "log in to this agent on the computer");
 		}
 		if (isBusyError(err)) return error(res, 409, "agent-session-busy", "the agent on the computer is using this session");
-		warn(`${agentId}: ${err?.code === "timeout" ? "timed out" : "request failed"}`); // never the message: it may quote the conversation
-		return error(res, 502, "agent-failed", err?.code === "timeout" ? "timeout" : "the agent answered with an error");
+		warn(`${agentId}: ${err?.code === "timeout" ? "timed out" : err?.code === "exited" ? "exited" : "request failed"}`); // never the message: it may quote the conversation
+		// `timeout` / `exited`: the same words as the health check's (the app shows agentHealthText for them).
+		return error(res, 502, "agent-failed", err?.code === "timeout" || err?.code === "exited" ? err.code : "the agent answered with an error");
 	};
 
 	/** Apply the explicit mode (and an optional choice from the phone). */
@@ -812,6 +938,8 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 				const r = await s.client.prompt(s.agentSessionId, [...prompt, ...hint]);
 				reason = typeof r?.stopReason === "string" ? r.stopReason : "end_turn";
 				if (r?.usage) s.usage = { ...(s.usage ?? {}), ...r.usage };
+				// T-135: the turn's own token counts go to the token history (lib/usage-history.js); never fails the turn.
+				if (r?.usage && onTurnUsage) try { onTurnUsage({ agentId: s.agentId, model: modelOfOptions(s.configOptions), usage: r.usage, time: now() }); } catch { /* history only */ }
 			}
 		} catch (err) {
 			if (isAuthError(err)) {
@@ -834,9 +962,16 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		if (turnResults && publish()) await turnResults.end({ key: s.id, turn: s.turn, reason: resultReason, publish });
 		emit(s, "turn/end", { turn: s.turn, reason: resultReason, stopReason: reason, ...(s.usage ? { usage: s.usage } : {}) });
 		s.turnRunning = false;
+		const plan = s.proposedPlan;
+		const reply = s.planReply;
+		s.proposedPlan = null;
+		s.planReply = "";
 		if (sessions.get(s.id) === s) {
 			status(s, "idle");
 			armIdle(s);
+			// T-133: Codex ends its turn after "revise": the phone's words go next; Antigravity's plan is asked about now.
+			if (reply && !s.client.exited && !s.endReason) followUp(s, reply);
+			else if (plan && reason === "end_turn") raisePlan(s, plan);
 		}
 		return reason;
 	}
@@ -862,7 +997,8 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		if (s.turnRunning) throw Object.assign(new Error("turn-running"), { status: 409, code: "turn-running" });
 		if (text) emit(s, "user/message", { messageId: `${s.id}#u${s.turn + 1}`, text: clamp(text, 2000) });
 		const prompt = context ? `${text}\n\n${HANDOFF_CONTEXT}\n${context}` : text;
-		return runTurn(s, [{ type: "text", text: prompt }]);
+		// T-161: each `@` file reference also goes as a `resource_link` (ACP's baseline prompt content).
+		return runTurn(s, [{ type: "text", text: prompt }, ...resourceLinksFor(s.cwd, text)]);
 	}
 
 	async function create(agentId, cwd, device, mode) {
@@ -909,6 +1045,8 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 	// Tests may lower the hourly cap and move the clock (agentHubTest); nothing raises it.
 	const perHour = Math.min(MAX_DELEGATIONS_PER_HOUR, Math.max(1, Math.floor(Number(team?.delegationsPerHour)) || MAX_DELEGATIONS_PER_HOUR));
 	const teamNow = typeof team?.now === "function" ? team.now : now;
+	// Tests shorten the wait (agentHubTest.delegateWaitMs); nothing lengthens it past the measured limit.
+	const waitMs = Math.min(DELEGATE_WAIT_MS, Math.max(1, Number(team?.waitMs) || DELEGATE_WAIT_MS));
 	const bridge = team ? createTeamBridge({ onCall: (holder, method, params) => teamCall(holder, method, params) }) : null;
 	async function teamFor(depth, rootPid) {
 		if (!bridge) return { servers: [] };
@@ -953,6 +1091,12 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		if (method === "team_delegate") {
 			if (holder.depth > 0) return toolText("refused: a delegated session cannot delegate further (one level only)", true);
 			return delegate(s, params);
+		}
+		if (method === "team_wait") {
+			if (holder.depth > 0) return toolText("refused: a delegated session has no delegated tasks", true);
+			const job = typeof params.taskId === "string" ? s.delegations.get(params.taskId) : undefined;
+			if (!job) return toolText("no delegated task with this taskId in this session (its answer may already have been returned)", true);
+			return awaitDelegation(s, params.taskId, job);
 		}
 		throw new Error(`unknown tool: ${clamp(method, 60)}`);
 	}
@@ -1002,7 +1146,7 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		const folder = delegationDirectory(parent.cwd, requested);
 		if (!folder) return toolText("cwd must be an existing, unprotected folder inside this session's folder", true);
 		if (delegating >= maxDelegations) return toolText(`${delegating} delegated tasks are running (the most at once): wait for one to finish`, true);
-		if ([...parent.approvals.keys()].filter((id) => id.startsWith(`${parent.id}#d`)).length >= MAX_PENDING_DELEGATIONS) return toolText("another delegation is already waiting for your approval on the phone: wait for the answer", true);
+		if ([...parent.approvals.keys()].filter((id) => id.startsWith(`${parent.id}#d`)).length >= MAX_PENDING_DELEGATIONS) return toolText("another delegation is already waiting for the user's approval on the phone: call team_wait with its taskId", true);
 		const t0 = teamNow();
 		parent.delegationTimes = parent.delegationTimes.filter((t) => t0 - t < DELEGATION_WINDOW_MS);
 		if (parent.delegationTimes.length >= perHour) {
@@ -1012,6 +1156,34 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		parent.delegationTimes.push(t0); // synchronous with the checks above: parallel calls cannot slip past them
 		const rec = board.add({ title: titleOf(params.title) || `${agentId} task`, status: "open", agent: agentId, parentSessionId: parent.id });
 		boardFrame();
+		// The work goes on without the call (T-93 rest): the call waits at most `waitMs`, then team_wait fetches it.
+		const job = { agentId, phase: "asking", result: null };
+		job.done = runDelegation(parent, params, agentId, task, folder, rec, job)
+			.then((r) => (job.result = r), () => (job.result = toolText(`${agentId} failed`, true)))
+			.then(() => {
+				// answers nobody fetched: keep the newest few
+				const kept = [...parent.delegations].filter(([, j]) => j.result);
+				for (const [id] of kept.slice(0, Math.max(0, kept.length - MAX_KEPT_ANSWERS))) parent.delegations.delete(id);
+			});
+		parent.delegations.set(rec.id, job);
+		return awaitDelegation(parent, rec.id, job);
+	}
+
+	/** Wait at most `waitMs` for a delegated task: its answer (handed over once), or where it stands and its taskId. */
+	async function awaitDelegation(parent, taskId, job) {
+		let timer;
+		await Promise.race([job.done, new Promise((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); })]);
+		clearTimeout(timer);
+		if (job.result) {
+			parent.delegations.delete(taskId);
+			return job.result;
+		}
+		if (sessions.get(parent.id) !== parent) throw new Error("this session has ended");
+		const where = job.phase === "asking" ? "still waiting for the user's approval on the phone" : `${job.agentId} is still working on it`;
+		return toolText(JSON.stringify({ taskId, status: job.phase === "asking" ? "waiting-for-approval" : "running", note: `${where}: call team_wait with this taskId to get the answer` }));
+	}
+
+	async function runDelegation(parent, params, agentId, task, folder, rec, job) {
 		const settle = (status, text, isError = true, child) => {
 			if (status !== "done" && !inTeam(agentId)) status = "reassign"; // switched off meanwhile (T-89)
 			board.update(rec.id, { status });
@@ -1031,6 +1203,7 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 			} catch (err) {
 				return settle(err?.code === "agent-not-found" ? "stopped" : "failed", `could not start ${agentId} (${err?.code ?? "failed"})`);
 			}
+			job.phase = "running";
 			board.update(rec.id, { status: "in_progress", sessionId: child.id });
 			boardFrame();
 			delegationFrame(parent, { taskId: rec.id, agent: agentId, status: "running", sessionId: child.id });
@@ -1077,7 +1250,10 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		const parsed = gate(device, sessionId);
 		const s = parsed && (sessions.get(sessionId) ?? recentRead(sessionId));
 		const att = s?.attachments.get(String(attachmentId ?? ""));
-		if (!att) return error(res, 404, "attachment-not-found");
+		if (!att) {
+			logAttachmentFailure(logger, sessionId, attachmentId, 404, "attachment-not-found"); // T-129: an evicted ACP image (memory only) lands here
+			return error(res, 404, "attachment-not-found");
+		}
 		let buf;
 		if (att.data) buf = Buffer.from(att.data, "base64");
 		else {
@@ -1103,11 +1279,7 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 				if (fd !== undefined) closeSync(fd);
 			}
 		}
-		res.writeHead(200, {
-			"content-type": att.mediaType, "content-length": buf.length, "cache-control": "private, max-age=3600", connection: "close",
-			"x-attachment-meta": asciiJson({ width: 0, height: 0, bytes: buf.length, name: att.name ?? null }),
-		});
-		res.end(buf);
+		return sendAttachment(req, res, buf, { mediaType: att.mediaType, meta: { name: att.name ?? null }, key: `${sessionId}/${attachmentId}`, logger, thumbs: thumbs() });
 	}
 
 	// A parent of an agent this device may not see is not named (a computer sees only team agents).
@@ -1184,6 +1356,27 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 			return sendJson(res, 200, { ok: true, sessionId: s.id, agent: s.agentId, events: s.events, configOptions: s.configOptions, title: s.title, running: s.turnRunning, ...parentOf(device, s.parentId), ...(s.children?.size ? { children: [...s.children].filter((id) => gate(device, id)) } : {}) });
 		}
 
+		if (sub === "/commands") {
+			// T-167: what the agent itself said it offers (commands and skills), used as `/name` text. Empty until
+			// the agent has sent its list for that folder; an agent that never sends one has no list on the phone.
+			if (method !== "GET" && method !== "HEAD") return error(res, 405, "method-not-allowed");
+			const sessionId = url.searchParams.get("sessionId");
+			const parsed = gate(device, sessionId);
+			if (!parsed) return error(res, 404, "session-not-found");
+			const cwd = (sessions.get(sessionId) ?? recentReads.get(sessionId)?.s)?.cwd ?? url.searchParams.get("cwd") ?? "";
+			return sendJson(res, 200, { ok: true, commands: [], skills: agentCommands.get(`${parsed.agentId}\n${cwd}`) ?? [] });
+		}
+
+		if (sub === "/file-mentions") {
+			// T-161: `@` candidates in the session's folder, protected paths left out (lib/file-mentions.js).
+			if (method !== "GET" && method !== "HEAD") return error(res, 405, "method-not-allowed");
+			const sessionId = url.searchParams.get("sessionId");
+			if (!gate(device, sessionId)) return error(res, 404, "session-not-found");
+			const cwd = (sessions.get(sessionId) ?? recentReads.get(sessionId)?.s)?.cwd ?? url.searchParams.get("cwd") ?? "";
+			const r = await folderFileMentions(cwd, url.searchParams.get("q") ?? "");
+			return r.error ? error(res, r.status, r.error) : sendJson(res, 200, { ok: true, items: r.items });
+		}
+
 		if (sub === "/team" && board) {
 			if (method !== "GET" && method !== "HEAD") return error(res, 405, "method-not-allowed");
 			const tasks = board.list().filter((t) => (t.agent ? canSee(device.kind, t.agent) : device.kind === "phone")).map(({ parentSessionId, ...t }) => ({ ...t, ...parentOf(device, parentSessionId) }));
@@ -1222,7 +1415,10 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 				}
 			}
 			if (s.turnRunning) return error(res, 409, "turn-running", "wait for the turn to end, or cancel it");
-			const prompt = [...(text ? [{ type: "text", text }] : []), ...images.map((im) => ({ type: "image", mimeType: im.mediaType, data: im.data }))];
+			// T-133: a new message answers a plan the Hub asked about (it stays unapproved).
+			for (const [id, p] of s.approvals) if (p.local) settleApproval(s, id, { outcome: { outcome: "cancelled" } }, "cancelled");
+			// T-161: `@` file references also go as `resource_link`s (lib/file-mentions.js).
+			const prompt = [...(text ? [{ type: "text", text }] : []), ...images.map((im) => ({ type: "image", mimeType: im.mediaType, data: im.data })), ...resourceLinksFor(s.cwd, text)];
 			// The phone's own message, as the existing timeline shows it (images by attachment).
 			const userImages = images.map((im) => addAttachment(s, { mediaType: im.mediaType, data: im.data }));
 			const turn = s.turn + 1;
@@ -1232,14 +1428,7 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		}
 		if (!s) return error(res, 404, "session-not-found");
 		if (action[1] === "stop-tree") return sendJson(res, 200, { ok: true, ended: stopTree(s) });
-		if (action[1] === "cancel") {
-			for (const c of [s, ...[...s.children].map((id) => sessions.get(id)).filter(Boolean)]) {
-				if (c.awaitingSnapshot) c.awaitingSnapshot = false;
-				else c.client.cancel(c.agentSessionId); // a cancel reaches the sub-sessions too (T-93)
-				cancelPending(c);
-			}
-			return sendJson(res, 200, { ok: true, accepted: true });
-		}
+		if (action[1] === "cancel") return cancelTurn(s), sendJson(res, 200, { ok: true, accepted: true });
 		if (action[1] === "respond") {
 			// The app's generic respond (wrist, notification, the DSH-style card) sends { kind: "question" | "approval" |
 			// "cancel", rpcId, approvalId?, outcome? }: its rpcId is the Hub's questionId / approvalId (audit 2026-12-02).
@@ -1262,7 +1451,10 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 			const wantKind = OPTION_KINDS.has(body.kind) ? body.kind : body.outcome === "allowed-once" ? "allow_once" : body.outcome === "rejected" ? "reject_once" : "";
 			const opt = typeof body.optionId === "string" ? p.options.find((o) => o.optionId === body.optionId) : p.options.find((o) => o.kind === wantKind);
 			if (!opt) return error(res, 400, "approval-option-invalid", "optionId (or kind) must be one of the offered options");
-			settleApproval(s, approvalId, { outcome: { outcome: "selected", optionId: opt.optionId } }, outcomeOfKind(opt.kind), opt.optionId);
+			// T-133: words with a plan answer ("tell the agent what to change", or how to go on) become the next message.
+			const reply = p.plan ? planReplyText(body.text) : "";
+			if (reply && !p.local && OPTION_KINDS.has(opt.kind) && opt.kind.startsWith("reject")) s.planReply = reply;
+			settleApproval(s, approvalId, { outcome: { outcome: "selected", optionId: opt.optionId }, ...(p.local && reply ? { reply } : {}) }, outcomeOfKind(opt.kind), opt.optionId);
 			return sendJson(res, 200, { ok: true, accepted: true });
 		}
 		if (action[1] === "config") {
@@ -1301,6 +1493,16 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 			}
 			return false;
 		},
+		/**
+		 * T-131: Stop on the lock-screen card (lib/live-activity.js): cancels session [sessionId]'s turn only while that
+		 * turn ([turn], the card's) still runs; a later turn is not stopped by an old card. False when nothing was done.
+		 */
+		stopFromPush(sessionId, turn) {
+			const s = sessions.get(sessionId);
+			if (!s || !s.turnRunning || s.turn !== turn || s.client?.exited) return false;
+			cancelTurn(s);
+			return true;
+		},
 		/** A wrist text reply for a Hub session: false when it is not open any more; throws while a turn runs. */
 		sendFromPush(sessionId, text) {
 			const s = sessions.get(sessionId);
@@ -1310,6 +1512,32 @@ export function createSessionHub({ catalog, processes, canSee, isPaired = () => 
 		},
 		pendingFrames,
 		sessions,
+		/**
+		 * T-137: the message text the Hub already holds (open sessions, and the few histories read in the last minutes),
+		 * searched literally and case-insensitively for `query`, newest message first. Starts no agent: a session that
+		 * is not in memory is not searched (reading it would start its agent and hold the session, audit F9).
+		 * `device` sees what the history route would show it. Hits: `{ id, text, at }`, the newest per session.
+		 */
+		searchHistory(query, device, limit = 30) {
+			const needle = String(query ?? "").toLowerCase();
+			if (!needle || !device || stopped) return [];
+			const held = new Map();
+			for (const s of sessions.values()) held.set(s.id, s);
+			for (const [key, r] of recentReads) if (!held.has(key) && recentRead(key)) held.set(key, r.s);
+			const hits = [];
+			for (const s of held.values()) {
+				if (!gate(device, s.id)) continue;
+				for (let i = s.events.length - 1; i >= 0; i--) {
+					const e = s.events[i];
+					if (e.type !== "user/message" && e.type !== "assistant/message") continue;
+					const text = typeof e.data?.text === "string" ? e.data.text : "";
+					if (!text.toLowerCase().includes(needle)) continue;
+					hits.push({ id: s.id, text, at: Number.isFinite(e.time) ? e.time : null });
+					break;
+				}
+			}
+			return hits.sort((a, b) => (b.at ?? 0) - (a.at ?? 0)).slice(0, limit);
+		},
 		create, source, sendText, endIn, failure,
 		async stop(s, reason) {
 			end(s, reason);

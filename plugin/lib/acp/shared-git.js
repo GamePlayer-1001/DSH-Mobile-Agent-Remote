@@ -425,6 +425,11 @@ export function createGitExecution({ options, agent, visible, isPaired, exchange
 			if (!localAllowed()) return;
 			const state = result?.status === "discussion-only" ? failure("discussion-only") : executionResult(result);
 			Object.assign(tasks[index], state);
+			if (state.status === "rebase-conflict") {
+				run.execution.status = "failed";
+				emit(run);
+				return; // Never run later tasks on top of an unresolved conflict.
+			}
 			emit(run);
 			if (state.status !== "pushed") continue;
 			latest = result.commit;

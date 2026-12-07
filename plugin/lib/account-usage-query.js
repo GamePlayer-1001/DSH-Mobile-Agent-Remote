@@ -332,6 +332,9 @@ async function queryCodexUsage(ctx) {
 	}
 }
 
+/** OpenCode Go usage, as documented (T-134). Same `usage.{rolling,weekly,monthly}` shape as before. */
+export const OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage";
+
 async function queryOpenCodeUsage(ctx) {
 	let profile;
 	try {
@@ -347,7 +350,8 @@ async function queryOpenCodeUsage(ctx) {
 	const key = await resolveOpenCodeCredential(ctx, profile?.apiKeyEnv);
 	if (!key) return { configured: false };
 	// 不接受设置页可配置的 baseURL，避免把套餐密钥发送到非官方/内网地址。
-	const url = "https://opencode.ai/zen/go/v1/usage";
+	// T-134: the documented route (https://opencode.ai/docs/console/go/#usage); `/zen/go/v1/usage` is in no doc.
+	const url = OPENCODE_GO_USAGE_URL;
 	try {
 		const response = await fetch(url, {
 			headers: { authorization: `Bearer ${key}`, accept: "application/json" },
@@ -364,10 +368,15 @@ async function queryOpenCodeUsage(ctx) {
 	}
 }
 
-export async function queryAccountUsage(ctx, client = {}) {
+/**
+ * T-134 (owner, D59): Codex quota is read through the documented `codex app-server` (lib/quota/codex-app-server.js).
+ * The dsh-codex-connect route below calls the undocumented chatgpt.com/backend-api/wham/usage, so it runs only when
+ * `codexConnect` is true (config `quota.codexConnect`, off unless the owner turns it on).
+ */
+export async function queryAccountUsage(ctx, client = {}, { codexConnect = false } = {}) {
 	const results = await Promise.all([
 		queryDeepSeekUsage(ctx, client),
-		queryCodexUsage(ctx),
+		codexConnect ? queryCodexUsage(ctx) : { configured: false },
 		queryOpenCodeUsage(ctx),
 	]);
 	const sources = results.filter((result) => result?.source).map((result) => result.source);

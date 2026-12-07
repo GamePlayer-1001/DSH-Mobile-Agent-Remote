@@ -39,7 +39,7 @@ import { createDiscussion } from "./roundtable.js";
 import { hex, sha256 } from "../relay/crypto.js";
 import { AGENT_ID, DSH_AGENT_ID, SwitchStore, visibleTo } from "./switches.js";
 
-export function createAgentHub({ ctx, config, readJson, error, connections, relayPeerOf, relay = () => null, logger = ctx?.logger, dshDefaults, turnResults, onAsk = null }) {
+export function createAgentHub({ ctx, config, readJson, error, connections, relayPeerOf, relay = () => null, logger = ctx?.logger, dshDefaults, turnResults, onAsk = null, onSettled = null, onDiscussionEvent = null, usageHistory = null }) {
 	let test = {};
 	try {
 		test = ctx?.agentHubTest ?? {};
@@ -333,6 +333,8 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 	// F1: what another computer calls this one (lib/peer/index.js: the fingerprint of the key in its pairing link), so a phone can tell them apart.
 	const ownId = () => test.ownId ?? (relay()?.identity?.x?.pub ? hex(sha256(relay().identity.x.pub)).slice(0, 16) : null);
 	const discussion = discussionOn ? createDiscussion({
+		onAsk: (a) => { test.onDiscussionAsk?.(a); return onAsk?.(a); },
+		onNotify: (n) => { test.onDiscussionNotify?.(n); return onDiscussionEvent?.(n); },
 		ctx, config, defaults: dshDefaults, board, catalog, switches, canSee, isPaired, processes, maxProcesses,
 		peers: test.peers ?? (() => peersOf(localName(), config.p2p?.stun)), localName, ownId, phones: broadcastPhones, error, sharedGit: test.sharedGit,
 	}) : null;
@@ -341,8 +343,10 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 	api.discussionBusy = () => discussion?.busy() === true;
 	const unregisterTeam = teamOn ? registerFeature("agent-delegate") : () => {};
 	const unregisterParallel = registerFeature("agent-parallel");
+	const unregisterReviewTogether = registerFeature("agent-review-together");
+	const unregisterRunResults = registerFeature("agent-run-results");
 	const hub = createSessionHub({
-		team: teamOn ? { board, maxDelegations: test.maxDelegations ?? hubConfig.maxDelegations, delegationsPerHour: test.delegationsPerHour, now: test.teamNow } : null,
+		team: teamOn ? { board, maxDelegations: test.maxDelegations ?? hubConfig.maxDelegations, delegationsPerHour: test.delegationsPerHour, now: test.teamNow, waitMs: test.delegateWaitMs } : null,
 		catalog, processes, canSee, isPaired, canOpenCwd: (cwd) => parallel.canOpen(cwd), broadcastAgent, broadcastPhones, readJson, error, logger,
 		idleMs: test.idleMs ?? Math.max(1, Number(hubConfig.idleMinutes) || 15) * 60_000,
 		turnMs: test.turnMs,
@@ -352,12 +356,21 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 		turnResults: config.turnResult?.enabled !== false ? turnResults : null,
 		configCache,
 		onAsk,
+		onTurnUsage: usageHistory ? (u) => usageHistory.recordAcpTurn(u) : null,
+		onSettled, // T-130 (2): an approval settled, so a pushed notice can be cleared
+		thumbs: () => config?.attachmentThumbs?.enabled !== false, // T-129
 	});
 	const parallel = createParallelRoutes({ hub, catalog, canSee, isPaired, error, dir });
 	api.parallelSwept = parallel.swept;
 	api.sessions = hub.sessions;
 	api.answerFromPush = (approvalId, outcome) => hub.answerFromPush(approvalId, outcome);
+	api.stopFromPush = (sessionId, turn) => hub.stopFromPush(sessionId, turn); // T-131
 	api.sendFromPush = (sessionId, text) => hub.sendFromPush(sessionId, text);
+	/** T-137: `/session-search` also looks in the Hub's held histories (lib/host-session-search.js). */
+	api.searchHistory = (req, query, limit) => {
+		const device = deviceOf(req);
+		return device.kind === "nobody" ? [] : hub.searchHistory(query, device, limit);
+	};
 	/** `/attachment` with an `acp:` session id (lib/routes/send.js): images of a Hub session. */
 	api.attachment = (req, res, sessionId, attachmentId) => {
 		const device = deviceOf(req);
@@ -372,6 +385,8 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 		discussion?.dispose();
 		hub.endAll();
 		unregisterParallel();
+		unregisterReviewTogether();
+		unregisterRunResults();
 		unregisterTeam();
 		disposeBase();
 	};

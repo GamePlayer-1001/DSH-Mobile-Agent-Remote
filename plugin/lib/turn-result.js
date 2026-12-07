@@ -50,9 +50,9 @@ export const MAX_REPLAY_BYTES = 128 * 1024;
 const GIT_TIMEOUT_MS = 10_000;
 
 /** File tools of DSH (packages/fs/tool-fs, tool-str-replace-editor) and common ACP agents. */
-const WRITE_TOOLS = new Set(["write", "edit", "multiedit", "write_file", "edit_file", "create_file", "str_replace_editor", "str_replace_based_edit_tool"]);
-const PATCH_TOOLS = new Set(["apply_patch", "patch"]);
-const SHELL_TOOLS = new Set(["bash", "pwsh", "bash_persistent", "pwsh_persistent", "shell", "terminal", "run_terminal_cmd", "exec", "execute"]);
+export const WRITE_TOOLS = new Set(["write", "edit", "multiedit", "write_file", "edit_file", "create_file", "str_replace_editor", "str_replace_based_edit_tool"]);
+export const PATCH_TOOLS = new Set(["apply_patch", "patch"]);
+export const SHELL_TOOLS = new Set(["bash", "pwsh", "bash_persistent", "pwsh_persistent", "shell", "terminal", "run_terminal_cmd", "exec", "execute"]);
 
 /**
  * A command counts as a check when one of its pipeline parts starts with a known test / build / lint tool.
@@ -86,10 +86,10 @@ const CHECK_RE = new RegExp(
  * Shell list and pipeline operators, captured: `&&`, `||`, `|` / `|&`, `;`, a newline, and a lone `&` (background),
  * but not the `&` of a redirection such as `2>&1` or `&>`.
  */
-const SHELL_SEP_RE = /(&&|\|\||\|&?|;|\n|(?<![<>&])&(?![>&]))/;
+export const SHELL_SEP_RE = /(&&|\|\||\|&?|;|\n|(?<![<>&])&(?![>&]))/;
 
 /** What runs a command without changing whose exit status it is: dropped before the tool is looked for. */
-const WRAPPER_RE = /^(?:(?:sudo|time|nice|env)\s+(?:-\S+\s+)*|timeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+|(?:uv|poetry|pipenv)\s+run\s+|(?:ba|z)?sh\s+-l?c\s+["']|\w+=\S*\s+)+/;
+export const WRAPPER_RE = /^(?:(?:sudo|time|nice|env)\s+(?:-\S+\s+)*|timeout\s+(?:-\S+\s+)*\d+(?:\.\d+)?[smhd]?\s+|(?:uv|poetry|pipenv)\s+run\s+|(?:ba|z)?sh\s+-l?c\s+["']|\w+=\S*\s+)+/;
 /** A package manager's own flags and workspace choice, between its name and the script. */
 const PM_FLAGS_RE = /^(npm|pnpm|yarn|bun)\s+(?:(?:-r|--recursive|-s|--silent|workspaces|(?:--prefix|--filter|-F|-C|--dir|--workspace|-w|workspace)(?:=|\s+)\S+)\s+)+/;
 
@@ -742,12 +742,14 @@ export function summaryText(s) {
  * DSH session events → tracker. `blocksToText` turns message content into text (lib/timeline.js).
  * Subagent sessions are part of their parent's turn and get no card.
  */
-export function dshEventAdapter(tracker, { blocksToText }) {
+export function dshEventAdapter(tracker, { blocksToText, onToolCall }) {
 	const owners = new Map(); // subagent session id -> the top-level turn it works for (T-122)
 	return (session, event) => {
 		const key = session?.id;
 		if (!key || !event) return;
 		const d = event.data ?? {};
+		// T-132: every call (subagents' too, card or no card) for its approval's risk (lib/approval-risk.js).
+		if (event.type === "tool/call") onToolCall?.({ callId: d.callId, name: d.name, args: d.arguments, cwd: session.header?.cwd });
 		if (session.header?.origin === "subagent") {
 			// A subagent's files are its parent turn's: they must survive the card's narrowing to the turn's own writes.
 			const parent = session.header.parentSession;

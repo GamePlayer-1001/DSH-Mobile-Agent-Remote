@@ -10,6 +10,7 @@ import { requestAbort } from "../api-helpers.js";
 import { firstRootAgent, jobsCallerFor } from "../host-compat.js";
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { isEndpointUnavailable, rpcError } from "../rpc-adapter.js";
+import { listSessionSkills } from "../skill-catalog.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 export async function handleAgentsRoutes(deps, req, res, url, rest, method, miss) {
@@ -242,7 +243,8 @@ export async function handleAgentsRoutes(deps, req, res, url, rest, method, miss
 			if (!commands) {
 				// 兼容：commands 服务未注册（desktop profile / 旧 DSH 无 dsh-commands host 服务）——
 				// 返回空列表 + unavailable 标记，不硬 503（App 端点击命令入口时弹"无可用命令"提示）
-				sendJson(res, 200, { ok: true, commands: [], unavailable: true });
+				// T-167: skills come from their own host catalog and are still listed.
+				sendJson(res, 200, { ok: true, commands: [], unavailable: true, skills: await listSessionSkills(ctx, sessionId) });
 				return;
 			}
 			// v3.2.0（真机验收）：休眠会话先按 /send 同一条路径恢复——此前未挂载会话直接 404，
@@ -259,6 +261,7 @@ export async function handleAgentsRoutes(deps, req, res, url, rest, method, miss
 						description: c.description,
 						...(c.input ? { input: c.input } : {}),
 					})),
+					skills: await listSessionSkills(ctx, sessionId), // T-167
 				});
 			} catch (err) {
 				return error(res, 400, "commands-list-failed", err?.message ?? String(err));

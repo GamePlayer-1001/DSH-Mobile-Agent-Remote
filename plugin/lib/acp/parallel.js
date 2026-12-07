@@ -7,6 +7,7 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { FILTER_CONFIG_RE, filterOverrides, GIT_SAFE_ARGS, gitEnv, resolveGit } from "../git-safe.js";
 import { readBody, sendJson } from "../http-util.js";
 import { isProtectedFile, isProtectedPath, realPathOf } from "../protected-paths.js";
+import { doingOf, FINDING_FORMAT, parseFindings, resultOf } from "./run-results.js";
 import { AGENT_ID } from "./switches.js";
 
 const MAX_GROUPS = 32;
@@ -20,6 +21,13 @@ const ROLE_PROMPTS = {
 	write: "Implement the task.",
 	review: "Review the changes for correctness. Report concrete findings and leave the files untouched.",
 	fix: "Use the review to fix the implementation and verify the result.",
+};
+/** D73 "review together": how many reviewers, the most careful mode each agent has, and what each step is asked. */
+const MAX_REVIEWERS = 4;
+const READ_ONLY_MODES = Object.freeze({ "claude-acp": "plan", "codex-acp": "read-only", "antigravity-acp": "plan" });
+const TOGETHER_PROMPTS = {
+	review: `Review the code this task is about: correctness, security, performance and readability. Report concrete findings with file and line. ${FINDING_FORMAT} Read only: leave every file untouched.`,
+	summary: `Several agents reviewed the task below. Merge their reviews into one list: drop duplicates, order by severity, and say where they disagree. ${FINDING_FORMAT} Read only: leave every file untouched.`,
 };
 const fail = (status, code) => Object.assign(new Error(code), { status, code });
 const token = () => randomBytes(6).toString("hex");
@@ -625,28 +633,78 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 		return group ? withGroup(group.id, device, startFrom) : startFrom();
 	}
 
-	async function workflow(body, device) {
-		const { cwd, text, roles } = body;
-		if (!isText(text) || !ROLES.every((role) => typeof roles?.[role] === "string")) throw fail(400, "bad-request");
-		const agentIds = ROLES.map((role) => roles[role]);
-		await allowed(device, agentIds);
+	/** A preset's folder: a real directory outside a parallel group's copies. */
+	async function workflowFolder(cwd) {
 		const original = await optionalRepository(cwd);
 		const target = realpathSync(safePath(cwd));
 		if (!lstatSync(target).isDirectory()) throw fail(400, "bad-request");
 		if (groupFor(target)) throw fail(409, "parallel-group-busy");
+		return { original, target };
+	}
+
+	function newWorkflow(device, agentIds, preset) {
 		if (workflows.size >= MAX_GROUPS) {
 			const completed = [...workflows.values()].find((row) => row.status !== "running");
 			if (!completed) throw fail(429, "handoff-workflow-limit");
 			workflows.delete(completed.workflowId);
 		}
-		const workflowId = token();
-		const row = { workflowId, status: "running", sessions: [], deviceId: device.id ?? null, agentIds };
-		workflows.set(workflowId, row);
+		const row = { workflowId: token(), preset, status: "running", sessions: [], deviceId: device.id ?? null, agentIds, live: new Map(), stopped: false, startedAt: Date.now() };
+		workflows.set(row.workflowId, row);
+		return row;
+	}
+
+	/** A step's session is listed (and can be stopped with the run) from the moment it exists. */
+	async function track(row, role, agentId, s) {
+		const step = { role, agentId, sessionId: s.id, state: "running" };
+		row.sessions.push(step);
+		row.live.set(s.id, s);
+		if (row.stopped) {
+			await settle(row, step, false);
+			throw fail(409, "workflow-stopped");
+		}
+		return step;
+	}
+
+	async function settle(row, step, ok) {
+		const s = row.live.get(step.sessionId);
+		row.live.delete(step.sessionId);
+		step.state = ok ? "done" : "failed";
+		if (s && !s.endReason) await hub.stop(s, "handoff-step-ended");
+	}
+
+	function failed(row, err) {
+		row.status = "failed";
+		row.endedAt = Date.now();
+		row.error = row.stopped ? "workflow-stopped" : err.status ? err.code : "handoff-failed";
+	}
+
+	/** "Stop all": every session of the run ends; what they changed stays in the folder. */
+	async function stopWorkflow(row) {
+		if (row.status !== "running") return;
+		row.stopped = true;
+		await Promise.all([...row.live.values()].map((s) => hub.stop(s, "workflow-stopped")));
+	}
+
+	/** The first card a step's session waits on, shaped for the progress screen (D73). */
+	function pendingOf(s) {
+		for (const { frame: f } of s?.approvals?.values() ?? []) {
+			return { approvalId: f.approvalId, toolName: f.toolName, reason: f.reason, options: f.options, ...(f.risk && { risk: f.risk }), ...(f.plan && { plan: true }) };
+		}
+		return null;
+	}
+
+	async function workflow(body, device) {
+		const { cwd, text, roles } = body;
+		if (!isText(text) || !ROLES.every((role) => typeof roles?.[role] === "string")) throw fail(400, "bad-request");
+		const agentIds = ROLES.map((role) => roles[role]);
+		await allowed(device, agentIds);
+		const { original, target } = await workflowFolder(cwd);
+		const row = newWorkflow(device, agentIds, "write-review-fix");
 		let s;
 		try {
 			s = await hub.create(roles.write, target, device);
 		} catch (err) {
-			workflows.delete(workflowId);
+			workflows.delete(row.workflowId);
 			throw err;
 		}
 		void (async () => {
@@ -654,7 +712,7 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 			try {
 				for (const role of ROLES) {
 					const agentId = roles[role];
-					row.sessions.push({ role, agentId, sessionId: s.id });
+					const step = await track(row, role, agentId, s);
 					let reason;
 					let source;
 					try {
@@ -662,7 +720,7 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 						reason = await hub.sendText(s, text, context);
 						source = await hub.source(s.id, device);
 					} finally {
-						await hub.stop(s, "handoff-step-ended");
+						await settle(row, step, reason === "end_turn");
 					}
 					if (reason !== "end_turn") throw fail(409, "handoff-step-incomplete");
 					if (role === "fix") break;
@@ -672,15 +730,86 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 					const snapshot = await handoffContext(source, repo && { ...repo, against: original?.base });
 					context = `${ROLE_PROMPTS[next]}\n\n${snapshot}`;
 					await allowed(device, [agentId, roles[next]]);
+					if (row.stopped) throw fail(409, "workflow-stopped");
 					s = await hub.create(roles[next], target, device);
 				}
 				row.status = "completed";
+				row.endedAt = Date.now();
 			} catch (err) {
-				row.status = "failed";
-				row.error = err.status ? err.code : "handoff-failed";
+				failed(row, err);
 			}
 		})();
-		return { workflowId };
+		return { workflowId: row.workflowId };
+	}
+
+	/**
+	 * D73 "review together": 2-4 agents review the same task at once, each in its most careful phone mode (read-only
+	 * where the agent has one, otherwise every command and edit asks the phone); then one agent merges what the
+	 * reviewers who finished said. The reviews run in the session's folder and change nothing on purpose.
+	 */
+	async function reviewTogether(body, device) {
+		const { cwd, text, reviewers, summarizer } = body;
+		if (!isText(text) || !Array.isArray(reviewers) || reviewers.length < 2 || reviewers.length > MAX_REVIEWERS
+			|| !reviewers.every((id) => typeof id === "string") || typeof summarizer !== "string") throw fail(400, "bad-request");
+		const agentIds = [...reviewers, summarizer];
+		await allowed(device, agentIds);
+		const { target } = await workflowFolder(cwd);
+		const row = newWorkflow(device, agentIds, "review-together");
+		const started = [];
+		try {
+			for (const agentId of reviewers) {
+				const s = await hub.create(agentId, target, device, READ_ONLY_MODES[agentId]);
+				started.push({ s, step: await track(row, "review", agentId, s) });
+			}
+		} catch (err) {
+			await Promise.all(started.map(({ step }) => settle(row, step, false)));
+			workflows.delete(row.workflowId);
+			throw err;
+		}
+		void (async () => {
+			try {
+				const replies = await Promise.all(started.map(async ({ s, step }) => {
+					let reason;
+					let source;
+					try {
+						await allowed(device, [step.agentId]);
+						reason = await hub.sendText(s, text, TOGETHER_PROMPTS.review);
+						source = await hub.source(s.id, device);
+					} catch {
+						reason = null;
+					} finally {
+						await settle(row, step, reason === "end_turn");
+					}
+					if (reason === "end_turn") step.issues = parseFindings(source?.reply).total; // D78
+					return reason === "end_turn" ? { agentId: step.agentId, reply: source?.reply ?? "" } : null;
+				}));
+				if (row.stopped) throw fail(409, "workflow-stopped");
+				const done = replies.filter(Boolean);
+				if (!done.length) throw fail(409, "handoff-step-incomplete");
+				await allowed(device, [summarizer]);
+				const share = Math.floor(MAX_DIFF / done.length);
+				const context = [TOGETHER_PROMPTS.summary, ...done.map(({ agentId, reply }) =>
+					`Review by ${agentId}:\n${reply.length > share ? `${reply.slice(0, share)}\n[Review truncated]` : reply}`)].join("\n\n");
+				const s = await hub.create(summarizer, target, device, READ_ONLY_MODES[summarizer]);
+				const step = await track(row, "summary", summarizer, s);
+				let reason;
+				let source;
+				try {
+					await allowed(device, [summarizer]);
+					reason = await hub.sendText(s, text, context);
+					source = await hub.source(s.id, device);
+				} finally {
+					await settle(row, step, reason === "end_turn");
+				}
+				if (reason !== "end_turn") throw fail(409, "handoff-step-incomplete");
+				row.result = resultOf(source?.reply); // D78: the run page's result card
+				row.status = "completed";
+				row.endedAt = Date.now();
+			} catch (err) {
+				failed(row, err);
+			}
+		})();
+		return { workflowId: row.workflowId };
 	}
 
 	/**
@@ -759,15 +888,27 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 					if (!id) result = await start(body, device);
 					else result = await withGroup(id, device, (group) => end ? finish(group, device, body) : compare(group, device));
 				} else if (post) {
-					if (body?.preset === undefined) result = await handoff(body, device);
+					if (typeof body?.stop === "string") {
+						const row = workflows.get(body.stop);
+						if (!owned(row, device)) throw fail(404, "handoff-workflow-not-found");
+						await stopWorkflow(row);
+						result = { workflowId: row.workflowId };
+					} else if (body?.preset === undefined) result = await handoff(body, device);
 					else if (body.preset === "write-review-fix") result = await workflow(body, device);
+					else if (body.preset === "review-together") result = await reviewTogether(body, device);
 					else throw fail(400, "bad-request");
 				} else {
 					const row = workflows.get(url.searchParams.get("workflowId"));
 					if (!owned(row, device)) throw fail(404, "handoff-workflow-not-found");
 					await allowed(device, row.agentIds);
-					const { workflowId, status, sessions, error } = row;
-					result = { workflowId, status, sessions, ...(error && { error }) };
+					const { workflowId, preset, status, error, startedAt, endedAt } = row;
+					const sessions = row.sessions.map((step) => {
+						const live = row.live.get(step.sessionId);
+						const pending = pendingOf(live);
+						const doing = doingOf(live); // D78 (`agent-run-results`): the one line the run page shows
+						return { ...step, ...(pending && { pending }), ...(doing && { doing }) };
+					});
+					result = { workflowId, preset, status, sessions, startedAt, ...(endedAt && { endedAt }), ...(row.result && { result: row.result }), ...(error && { error }) };
 				}
 				active(device);
 				return sendJson(res, post && !end ? 202 : 200, { ok: true, ...result });
@@ -775,7 +916,7 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 				if (!paired(device)) return error(res, 404, "not-found");
 				if (err.groupId) return sendJson(res, err.status, { error: err.code, groupId: err.groupId });
 				if (err.status) return error(res, err.status, err.code);
-				if (route === "handoff" && err.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return hub.failure(res, err, body?.agentId ?? body?.roles?.write);
+				if (route === "handoff" && err.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return hub.failure(res, err, body?.agentId ?? body?.roles?.write ?? body?.reviewers?.[0]);
 				return error(res, 502, "parallel-git-failed");
 			} finally {
 				requestDevices.delete(device);

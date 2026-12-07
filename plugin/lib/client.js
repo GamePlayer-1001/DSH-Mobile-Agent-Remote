@@ -1,10 +1,11 @@
-// DSH Mobile Remote — 桌面 GUI 客户端模块
+// DSH Mobile-Agent Remote — 桌面 GUI 客户端模块
 // 在 dsh 设置页注册"连接移动端设备"页：显示供手机 App 扫码连接的二维码。
 //
 // 打包形态：window.__ModuleLoader__.load({ id, factory })（dsh-client-modules 约定）。
 // 手写 React.createElement（无 JSX/构建链），依赖由 dsh 客户端运行时提供。
 // 数据来源：POST /m/api/relay/pairing {mode:"lan"}（默认二维码：局域网加密配对，T-71）与
-// GET /m/api/qr-config（旧版 App 用的不加密二维码：地址+口令）。两者都仅限电脑本机桌面访问。
+// GET /m/api/qr-config（挂载路径与口令，给保持唤醒卡片用）。两者都仅限电脑本机桌面访问。
+// 不加密的 `DSHREMOTE|地址|口令` 旧二维码已去掉（D44 / T-127）：插件不再接受其他设备明文发来的口令。
 
 window.__ModuleLoader__.load({
 	// 必须与 package.json 的 name 逐字相同：宿主按包名等待这个 id 注册，对不上就报
@@ -78,53 +79,6 @@ window.__ModuleLoader__.load({
 				done();
 			}
 		}
-
-		/** 复制访问口令：60 秒后自动清空剪贴板（口令是唯一凭据，防其他应用读取；尽力而为）。 */
-		function copyToken(token) {
-			copyText(token);
-			setTimeout(function () {
-				try {
-					if (navigator.clipboard && window.isSecureContext) {
-						navigator.clipboard.readText().then(function (t) {
-							if (t === token) navigator.clipboard.writeText("");
-						});
-					}
-				} catch (_) {
-					/* 非安全上下文等场景尽力而为 */
-				}
-			}, 60000);
-		}
-
-		/**
-		 * 构造二维码载荷：`DSHREMOTE|<电脑地址（含挂载路径）>|<访问口令>`。
-		 *
-		 * 纯函数（不触碰 DOM/React），导出供回归测试直接调用。
-		 *
-		 * 为什么需要 withMount 判断（PR #32 / 蔡严庆，2026-10-04）：
-		 * qr-config 响应的 urls **已自带挂载路径**——服务端 lib/index.js 的两条分支都拼了
-		 * `${basePath}`（LAN 桥 `http://ip:3082/m`、回环 `http://ip:3080/m`）。旧实现在此处
-		 * 再拼一次 mount，二维码里就成了 `/m/m`；App 端 `_pathOf()` 把整段路径原样当作请求
-		 * 前缀，于是扫码连接一律 404（两种模式都中招，不只 LAN 桥）。
-		 * 故：仅当目标 url 自身不含路径时才补 mount。
-		 */
-		function buildQrPayload(data) {
-			var urls = Array.isArray(data && data.urls) ? data.urls : [];
-			var mount = String((data && data.basePath) || "/m").replace(/\/+$/, "");
-			var primary = urls.find(function (u) {
-				return !String(u).includes("127.0.0.1");
-			});
-			var qrTarget = primary ?? urls[0] ?? "http://127.0.0.1:3080";
-			var withMount = function (t) {
-				try {
-					var p = new URL(t).pathname.replace(/\/+$/, "");
-					return p ? t : t + mount;
-				} catch (e) {
-					return t + mount;
-				}
-			};
-			return "DSHREMOTE|" + withMount(qrTarget) + "|" + String((data && data.token) ?? "");
-		}
-		exports.buildQrPayload = buildQrPayload;
 
 		// ── 远程访问（端到端加密中继）──────────────────────────────────────────────
 		// 数据来自 /m/api/relay/*（与 qr-config 一样仅限电脑本机桌面访问）。下面这几个是不碰 DOM 的纯函数，
@@ -234,8 +188,8 @@ window.__ModuleLoader__.load({
 			".dshmr{display:flex;flex-direction:column;gap:12px;padding:4px 0 16px;color:var(--dsw-alias-label-primary);font-size:13px;line-height:1.5}",
 			".dshmr-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}",
 			".dshmr-card{box-sizing:border-box;width:100%;display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px 16px;border:.5px solid var(--dsw-alias-settings-card-stroke,rgba(128,128,128,.25));background:var(--dsw-alias-settings-card-fill,transparent);border-radius:var(--dsw-radius-xl,12px)}",
-			".dshmr-lan{order:1}.dshmr-remote{order:2}.dshmr-legacy{order:3}.dshmr-devices{order:4}.dshmr-awake{order:5}",
-			".dshmr-wide,.dshmr-legacy,.dshmr-devices,.dshmr-peers,.dshmr-awake,.dshmr-hub{grid-column:1/-1}.dshmr-peers{order:4}.dshmr-hub{order:6}",
+			".dshmr-lan{order:1}.dshmr-remote{order:2}.dshmr-devices{order:4}.dshmr-awake{order:5}",
+			".dshmr-wide,.dshmr-devices,.dshmr-peers,.dshmr-awake,.dshmr-hub{grid-column:1/-1}.dshmr-peers{order:4}.dshmr-hub{order:6}",
 			".dshmr-in{flex:1;min-width:0;padding:4px 8px;border-radius:8px;border:.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.35));background:none;font:inherit;font-size:12px;color:inherit}",
 			".dshmr-head{display:flex;align-items:center;gap:8px;min-height:22px}",
 			".dshmr-title{font-size:14px;line-height:22px;font-weight:500}",
@@ -302,7 +256,7 @@ window.__ModuleLoader__.load({
 			".dshmr-state{font-size:12px}",
 		].join("\n");
 
-		/** 卡片：标题行（标题 + 右侧的状态/计数）、正文、底部的折叠项（folds：fold() 或 legacy 按钮）。 */
+		/** 卡片：标题行（标题 + 右侧的状态/计数）、正文、底部的折叠项（folds：fold() 折叠项）。 */
 		function card(cls, title, headExtra, body, folds, key) {
 			return E(
 				"section",
@@ -655,7 +609,7 @@ window.__ModuleLoader__.load({
 		 * 同一个 Wi-Fi 里谁都能截获。现在第一个二维码是 `dsh://pair?…&lan=…`（允许中继时同时带中继地址，出门后用来建立直连）：手机在 LAN 桥上
 		 * 走 Noise 加密握手配对，口令从头到尾不出现在网络上；不需要中继、不需要账号、不收费（D5）。
 		 * 配对码一次性、5 分钟有效：页面开着时到期自动换新，配对成功也换新（下一台手机用新码）。
-		 * LAN 桥没开（web 版）或插件太旧时拿不到 → onAvailability(false)，页面退回旧二维码并说明它不加密。
+		 * LAN 桥没开时拿不到 → onAvailability(false)，页面说明怎样打开 LAN 桥（没有不加密的退路，D44 / T-127）。
 		 *
 		 * 返回「局域网配对」卡片的正文（二维码、本机指纹、复制链接）；倒计时通过 onCountdown 交给卡片标题行。
 		 */
@@ -950,9 +904,8 @@ window.__ModuleLoader__.load({
 
 		/**
 		 * 设置页 section：连接移动端设备。三张卡片：
-		 * 1. 局域网配对（LanPairing，默认、加密、免费）。旧版 App（1.1 及更早）读不了它：它们用的
-		 *    `DSHREMOTE|地址|口令` 二维码收在「旧版 App」后面，并写明不加密。插件拿不到加密配对时（LAN 桥没开），
-		 *    这张卡片直接显示旧二维码，同样写明不加密。
+		 * 1. 局域网配对（LanPairing，默认、加密、免费）。拿不到加密配对时（LAN 桥没开）只说明怎样打开 LAN 桥；
+		 *    不加密的旧二维码已去掉（D44 / T-127）。
 		 * 2. 远程配对、3. 已连接设备（RelayPanel）。4. 任务运行时（KeepAwakeCard，T-106）。
 		 */
 		function MobileDeviceSection() {
@@ -963,13 +916,10 @@ window.__ModuleLoader__.load({
 			var reloadHook = useState(0);
 			var reloadKey = reloadHook[0];
 			var setReloadKey = reloadHook[1];
-			// null = 还不知道；true = 有局域网加密配对；false = 没有（只能用旧二维码）
+			// null = 还不知道；true = 有局域网加密配对；false = 没有（LAN 桥没开）
 			var lanHook = useState(null);
 			var lan = lanHook[0];
 			var setLan = lanHook[1];
-			var legacyHook = useState(false);
-			var legacyOpen = legacyHook[0];
-			var setLegacyOpen = legacyHook[1];
 
 			useEffect(function () {
 				var alive = true;
@@ -998,88 +948,15 @@ window.__ModuleLoader__.load({
 				};
 			}, [reloadKey]);
 
-			/**
-			 * 旧二维码（不加密）+ 连接信息。返回 { body, notes }：body 是表面（二维码、地址、口令与复制按钮），
-			 * notes 是收进折叠里的警告与说明（不加密的原因、口令为空、别截屏转发）。
-			 */
-			function legacyBlock() {
-				if (data.status === "loading") return { body: [E("div", { className: "dshmr-empty", children: "加载中…" }, "lg-l")], notes: [] };
-				if (data.status === "error") {
-					return {
-						body: [E("div", { className: "dshmr-empty", children: "无法获取连接信息" }, "lg-e")],
-						notes: [E("div", { className: "dshmr-box dshmr-box-err", children: "无法获取连接信息：" + data.message + "（确认手机连接插件已启用，且路径为 /m）" }, "lg-e")],
-					};
-				}
-				// v3.0.0 review：二维码 URL 携带挂载路径（App 端解析后使用，不再写死 /m）
-				// PR #32：路径拼接的坑与取舍见上方 buildQrPayload 注释
-				var mount = String(data.basePath || "/m").replace(/\/+$/, "");
-				var qrPayload = buildQrPayload(data);
-				var qrSrc = mount + "/qr.png?text=" + encodeURIComponent(qrPayload);
-				var body = [
-					E("div", { className: "dshmr-qr", children: [E("img", { src: qrSrc, alt: "连接二维码（不加密）" }, "img")] }, "lg-qr"),
-					E("div", {
-						className: "dshmr-rows",
-						children: data.urls
-							.map(function (u) {
-								return E("div", { className: "dshmr-row", children: [
-									E("span", { className: "dshmr-url", children: u }, "u"),
-									E("button", { className: "dshmr-btn", style: { marginLeft: "auto" }, onClick: function () { copyText(u); }, children: "复制" }, "c"),
-								] }, u);
-							})
-							.concat([
-								E("div", { className: "dshmr-row", children: [
-									E("span", { children: "访问口令" }, "l"),
-									E("span", { className: "dshmr-url", children: data.token ? data.token.slice(0, 6) + "…" + data.token.slice(-4) : "未启用" }, "v"),
-									data.token ? E("button", { className: "dshmr-btn", style: { marginLeft: "auto" }, onClick: function () { copyToken(data.token); }, children: "复制" }, "c") : null,
-								] }, "lg-token"),
-							]),
-					}, "lg-rows"),
-				];
-				var notes = [
-					E("div", { className: "dshmr-box dshmr-box-warn", children: [WARN_ICON,
-						"这个二维码不加密：用它连接后，手机的每个请求都会在局域网上明文带着访问口令，同一个 Wi-Fi 里的人可以截获并控制这台电脑上的 agent。只给还不能更新的旧版 App（1.1 及更早）用；更新 App 后请改扫" +
-						(lan ? "加密的局域网配对二维码。" : "加密二维码（需要打开 LAN 桥）。")] }, "lg-warn"),
-					data.token
-						? null
-						: E("div", { className: "dshmr-box dshmr-box-err", children: [WARN_ICON,
-								"访问口令为空（局域网/内网环境）：现在只有这台电脑能连接，手机连不上。要让手机连接，请删掉 cordis.patch.yml 里空的 authToken（默认的 \"@auto\" 会自动生成口令），或打开 lanBridge / 中继，然后重启。"] }, "lg-empty"),
-					"旧版 App → 扫码连接 → 对准这个二维码；也可以在 App 里手动填写上面的地址和访问口令。",
-					"二维码包含访问口令，仅在本机显示；请勿截屏转发。App 与手机浏览器（/m 网页）共用同一连接。",
-				];
-				return { body: body, notes: notes };
-			}
-
 			var lanBody = [E(LanPairing, { onAvailability: setLan }, "lan")];
 			var lanFolds = [];
-			var lanChip = [];
 			if (lan === false) {
-				var lg = legacyBlock();
-				lanChip = [E("span", { className: "dshmr-chip dshmr-bad", children: "不加密" }, "chip")];
-				lanBody = lanBody.concat(lg.body);
-				lanFolds = [fold("为什么是旧二维码", ["这台电脑上局域网加密通道不可用（LAN 桥没有在监听，例如 DSH 网页版），所以这里显示的是不加密的旧二维码。"].concat(lg.notes), "why")];
+				lanBody = lanBody.concat([E("div", { className: "dshmr-box dshmr-box-err", children: [WARN_ICON,
+					"局域网加密通道不可用：LAN 桥没有在监听（例如 cordis.patch.yml 里 lanBridge.enabled 为 false，或端口被占用）。打开 LAN 桥并重启 DSH 后，这里会出现加密配对二维码；也可以用下面的远程配对。"] }, "lan-off")]);
 			} else if (lan === true) {
-				lanFolds = [
-					E("button", { className: "dshmr-fold-btn", "aria-expanded": legacyOpen ? "true" : "false", onClick: function () { setLegacyOpen(!legacyOpen); }, children: "旧版 App（1.1 及更早）" }, "lg-toggle"),
-					fold("说明", LAN_HELP, "help"),
-				];
+				lanFolds = [fold("说明", LAN_HELP, "help")];
 			}
-			var cards = [card("dshmr-lan" + (lan === false ? " dshmr-wide" : ""), "局域网配对", lanChip, lanBody, lanFolds, "lan-card")];
-			if (lan === true && legacyOpen) {
-				var lg2 = legacyBlock();
-				cards.push(
-					card(
-						"dshmr-legacy",
-						"旧版 App 二维码",
-						[
-							E("span", { className: "dshmr-chip dshmr-bad", children: "不加密" }, "chip"),
-							E("button", { className: "dshmr-btn", style: { marginLeft: "8px" }, onClick: function () { setLegacyOpen(false); }, children: "收起" }, "x"),
-						],
-						lg2.body,
-						[fold("为什么不加密", lg2.notes, "why")],
-						"legacy-card"
-					)
-				);
-			}
+			var cards = [card("dshmr-lan" + (lan === false ? " dshmr-wide" : ""), "局域网配对", [], lanBody, lanFolds, "lan-card")];
 			cards.push(E(RelayPanel, { onCredentialsChanged: function () { setReloadKey(function (k) { return k + 1; }); } }, "relay"));
 			// T-106：放在最后；要等 qr-config 给出口令和挂载路径。
 			if (data.status === "ready") cards.push(E(KeepAwakeCard, { basePath: data.basePath, token: data.token }, "awake"));

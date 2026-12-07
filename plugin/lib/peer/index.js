@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { mobileRemoteStateDir } from "../auto-config.js";
 import { b64u, hex, sha256, x25519Generate } from "../relay/crypto.js";
 import { parsePairingUri } from "../relay/pairing.js";
+import { loadWerift } from "../relay/p2p.js";
 import { connectPhone } from "../relay/phone.js";
 import { p2pConnect } from "./p2p.js";
 
@@ -38,7 +39,7 @@ export function peersOf(name, stun) {
 	return peers;
 }
 
-export function createPeers({ dir, name = "Computer", WebSocketImpl = globalThis.WebSocket, werift = () => import("werift"), stun = [], timeoutMs = 8000 }) {
+export function createPeers({ dir, name = "Computer", WebSocketImpl = globalThis.WebSocket, werift = loadWerift, stun = [], timeoutMs = 8000 }) {
 	const file = join(dir, "peers.json");
 	let peers = [];
 	try {

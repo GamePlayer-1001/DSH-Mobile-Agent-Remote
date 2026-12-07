@@ -14,6 +14,7 @@ import { isProtectedFile, isProtectedPath, isStillAt, realPathOf, removeCreatedE
 import { NOT_HANDLED } from "./route-groups.js";
 import { DIGEST_HEADER, fileSha256 } from "../file-digest.js";
 import { handleResumableUpload } from "../resumable-upload.js";
+import { dshFileMentions } from "../file-mentions.js";
 
 /** Replace a file's content through an already-checked descriptor (legacy upload). */
 function writeFdFully(fd, buf) {
@@ -261,6 +262,19 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 		} catch (err) {
 			return error(res, 400, "directory-unreadable", failureDetail(err)); // v3.1.5 S7：不再回主机绝对路径
 		}
+		return;
+	}
+
+	// T-161: `@` file references in the composer (lib/file-mentions.js); Agent Hub sessions have their own route.
+	if (rest === "/file-mentions") {
+		if (requireGet(method, res)) return;
+		const sessionId = url.searchParams.get("sessionId") ?? "";
+		if (!sessionId || sessionId.startsWith("acp:")) return error(res, 400, "bad-request", "missing sessionId");
+		const agent = ctx.get("agents")?.get(sessionId) ?? (await deps.resumeDormantAgent?.(sessionId))?.agent;
+		if (!agent) return error(res, 404, "session-not-found");
+		const r = await dshFileMentions(ctx, agent, url.searchParams.get("q") ?? "");
+		if (r.error) return r.error === "path-protected" ? protectedPathError(res) : error(res, r.status, r.error);
+		sendJson(res, 200, { ok: true, items: r.items });
 		return;
 	}
 

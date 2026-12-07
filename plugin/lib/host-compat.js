@@ -13,19 +13,10 @@
 export const jobsNeedsSessionId = (jobs) => typeof jobs?.events?.subscribe === "function";
 
 /**
- * 事件流打开：0.2.0 在途中插入了 uplink/peer，取消信号从**第 3 位移到第 5 位**。
- * 传错位不会报参数错误——信号落进 uplink、真正的 signal 为 undefined，
- * 宿主在 `AbortSignal.any` 处抛错并被重试循环吞掉，表现为"该通道不可用"。
- * 按形参个数判别（0.1.x 为 3，0.2.0 为 6）。
- */
-export const wireStreamTakesControl = (gateway) =>
-	typeof gateway?.openWireStream === "function" && gateway.openWireStream.length >= 5;
-
-/**
  * 进程内网关调用的 Peer 来源（issue #34，DSH 0.2.1-rc.2）。
  *
  * 宿主 0.2.1 删除了 `typertGateway.operatorPeer()` / `connection.operator` 兜底，改为
- * **每一个**网关入口（`invokeRpc` / `stream` / `openWireStream` / `dispatchRpc`）都先
+ * **每一个**网关入口（`invoke` / `stream` / `wireStream.open` / `$events/result`）都先
  * `assertPeerLive(peer)`——进程内调用者必须显式传一个活着的 Peer（`InvokeRemoteRequest.peer`
  * 已是必填）。0.2.1 给进程内调用者的入口是 `connection.createPeer({ principal, interactions })`。
  *
@@ -40,15 +31,6 @@ export const hostPeerSource = (gateway, connection) => {
 	if (typeof connection?.createPeer === "function") return "createPeer";
 	if (typeof gateway?.operatorPeer === "function") return "operatorPeer";
 	return "none";
-};
-
-/**
- * 0.2.1+：创建一个进程内 owner Peer（与浏览器 GUI 同主体，`interactions: "answer"` 才能开
- * `$events` 转发流）。旧代没有 `createPeer` 时返回 undefined，让网关自己兜底。
- */
-export const createInProcessPeer = (connection) => {
-	if (typeof connection?.createPeer !== "function") return undefined;
-	return connection.createPeer({ principal: { kind: "owner" }, interactions: "answer" });
 };
 
 /**

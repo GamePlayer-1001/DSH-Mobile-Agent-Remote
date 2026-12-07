@@ -10,6 +10,7 @@ import { queryAccountUsage, queryDeepSeekAccountBalance } from "../account-usage
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { rpcError } from "../rpc-adapter.js";
 import { NOT_HANDLED } from "./route-groups.js";
+import { addTokenUsage, emptyTotals, isUsageEvent } from "../usage-history.js";
 
 export async function handleUsageRoutes(deps, req, res, url, rest, method, miss) {
 	const {
@@ -31,7 +32,7 @@ export async function handleUsageRoutes(deps, req, res, url, rest, method, miss)
 			deps.accountUsageInFlight = queryAccountUsage(ctx, {
 				locale: url.searchParams.get("lang") ?? undefined,
 				timezoneOffsetSeconds: Number.isFinite(timezoneOffsetSeconds) ? timezoneOffsetSeconds : undefined,
-			}).then((body) => {
+			}, { codexConnect: deps.config?.quota?.codexConnect === true }).then((body) => { // T-134: off unless the owner says
 				if (body.failedCount === 0) deps.accountUsageCache = { at: Date.now(), body };
 				else deps.accountUsageCache = null;
 				return body;
@@ -125,6 +126,23 @@ export async function handleUsageRoutes(deps, req, res, url, rest, method, miss)
 		return;
 	}
 
+	// ── T-134 quota per agent (lib/quota/service.js): detected agents only; 404 while `quota.enabled` is off ──
+	if (rest === "/quota/agents") {
+		if (requireGet(method, res)) return;
+		const body = await deps.quota?.agents?.({ force: url.searchParams.get("refresh") === "1" });
+		if (!body) return error(res, 404, "not-found");
+		sendJson(res, 200, body);
+		return;
+	}
+
+	// ── T-135 token history by day, agent and model (lib/usage-history.js); only while `usageHistory.enabled` ──
+	if (rest === "/usage/history") {
+		if (requireGet(method, res)) return;
+		if (!deps.usageHistory?.enabled) return error(res, 404, "not-found");
+		sendJson(res, 200, deps.usageHistory.history({ days: url.searchParams.get("days") ?? 14 }));
+		return;
+	}
+
 	// ── 会话 token 统计（聚合 assistant/message 的 usage） ──
 	if (rest === "/usage") {
 		if (requireGet(method, res)) return;
@@ -133,19 +151,14 @@ export async function handleUsageRoutes(deps, req, res, url, rest, method, miss)
 		const sessions = ctx.get("sessions");
 		const session = sessions?.get(sessionId);
 		if (!session) return error(res, 404, "session-not-found");
-		const total = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, messages: 0 };
+		// T-135: the same fold as the token history (lib/usage-history.js), so the two always agree.
+		const total = emptyTotals();
 		let lastUsage = null; // 最近一次请求的用量样本（圆环同 PC 端口径：只取最新一轮，不用累计总量）
 		const usageEvents = eventsOf(session);
 		for (const event of usageEvents) {
-			if (event.type !== "assistant/message" || event.data?.usage === void 0) continue;
-			const u = event.data.usage;
-			total.inputTokens += u.inputTokens ?? 0;
-			total.outputTokens += u.outputTokens ?? 0;
-			total.cacheReadTokens += u.cacheReadTokens ?? 0;
-			total.cacheWriteTokens += u.cacheWriteTokens ?? 0;
-			total.reasoningTokens += u.reasoningTokens ?? 0;
-			total.messages += 1;
-			lastUsage = u;
+			if (!isUsageEvent(event)) continue;
+			addTokenUsage(total, event.data.usage);
+			lastUsage = event.data.usage;
 		}
 		const billed = total.inputTokens + total.cacheReadTokens + total.cacheWriteTokens;
 		total.cacheHitRate = billed > 0 ? total.cacheReadTokens / billed : 0;

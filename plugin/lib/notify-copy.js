@@ -21,6 +21,7 @@ export const NOTIFY_KINDS = /** @type {const} */ ([
   "balance",
   "reminder",
   "break",
+  "stalled",
 ]);
 
 /**
@@ -39,6 +40,8 @@ export function kindLabelOf(kind) {
       reminder: "有个事要你知道",
       // T-15 休息提醒（§5.7, D10）：只讲工作时长，不讲感情，不讲连续打卡。
       break: "休息提醒",
+      // T-130：运行中的会话很久没有新输出。
+      stalled: "可能卡住了",
     }[kind] ?? String(kind)
   );
 }
@@ -107,6 +110,14 @@ export function reportLines({ kind, title, detail, persona = "colleague", answer
       next: "不需要这个提醒的话，可以在设置里关掉。",
     };
   }
+  if (kind === "stalled") {
+    // T-130：只说观察到的事实（很久没有新输出），不猜原因。
+    return {
+      did: `好像卡住了${who}。`,
+      know: d === "" ? "一段时间没有新输出。" : d,
+      next: "打开 App 看看，或者让它停下重来。",
+    };
+  }
   // 未知类型：不编造三段，老实给标签 + 原文
   return {
     did: kindLabelOf(kind),
@@ -139,6 +150,8 @@ export function notifyHeadline({ kind, title, detail, persona = "colleague", sho
         return `余额提醒${who}`;
       case "reminder":
         return `有个事没结${who}`;
+      case "stalled":
+        return `好像卡住了${who}`;
       case "break":
         // 不属于任何会话：不带会话短码。
         return "已连续工作超过 2 小时";
@@ -231,7 +244,8 @@ export function parseHm(text) {
  */
 export function quietHoursSuppress(kind) {
   // `break`（T-15）：休息提醒在安静时段一律不发。
-  return kind === "completed" || kind === "balance" || kind === "reminder" || kind === "break";
+  // `stalled`（T-130）：不是在等人回答，安静时段里先憋着，时段结束后再说。
+  return kind === "completed" || kind === "balance" || kind === "reminder" || kind === "break" || kind === "stalled";
 }
 
 function clean(v) {

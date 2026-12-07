@@ -208,6 +208,9 @@ export function createProactiveScheduler({
     ? config.tickMs
     : DEFAULT_TICK_MS;
   const enabled = config.enabled !== false;
+  // T-179: the switch (and a daily limit of 0) governs what the plugin brings up by itself. A
+  // reminder the user created still goes out, so the "due only" path runs with the switch off.
+  const off = !enabled || dailyLimit <= 0;
 
   let state = readState(file);
   let timer = null;
@@ -251,6 +254,18 @@ export function createProactiveScheduler({
     save();
   }
 
+  /** Nothing goes out on this tick. */
+  function skip(at, reason) {
+    lastReason = reason;
+    // 闸门没过也要把"下一次该检查的时间"落盘：诊断页据此显示"它什么时候会再想说话"。
+    // With proactive messages off there is no such time, and nothing is written every minute.
+    if (!off) {
+      state = { ...state, nextFireAt: at.getTime() + tickMs };
+      save();
+    }
+    return { fired: false, reason };
+  }
+
   /**
    * 一次 tick：重算"现在该不该发"，该发就选一条并投递。
    *
@@ -259,12 +274,11 @@ export function createProactiveScheduler({
   let inFlight = false;
   async function tick() {
     if (inFlight) return { fired: false, reason: "in-flight" };
-    if (!enabled) return { fired: false, reason: "disabled" };
     inFlight = true;
     try {
       const at = now();
       const level = silenceLevel({ unansweredSince: state.unansweredSince, now: at });
-      const gate = canFire({
+      const gate = off ? { ok: false, reason: "disabled" } : canFire({
         now: at,
         dailyLimit,
         todaySent: state.todaySent,
@@ -278,33 +292,22 @@ export function createProactiveScheduler({
       });
       // T-32 fix: a reminder the user set is not proactive chatter. When the full gate says no
       // only because of idleness, a busy session, the daily allowance, the gap or silence decay,
-      // it may still go out, as long as the user is not chatting right now (quiet hours, pause
-      // and "off" always hold). pick() is asked for due reminders only, and anything else it
-      // returns is ignored.
+      // it may still go out, as long as the user is not chatting right now (quiet hours and pause
+      // always hold; T-179: proactive messages being off does not). pick() is asked for due
+      // reminders only, and anything else it returns is ignored.
       let dueOnly = false;
       if (!gate.ok) {
-        // A-35: decided from quiet hours, pause and "off" directly, not from the full gate's first
+        // A-35: decided from quiet hours and pause directly, not from the full gate's first
         // reason: after 7 silent days that reason is "silence-stopped" (checked before quiet hours),
         // and a due reminder went out at 03:00.
-        const lighter = !["paused", "disabled", "quiet-hours"].includes(gate.reason) && !state.paused && !isQuiet() && !isChatting();
-        if (!lighter) {
-          lastReason = gate.reason;
-          // 闸门没过也要把"下一次该检查的时间"落盘：诊断页据此显示"它什么时候会再想说话"。
-          state = { ...state, nextFireAt: at.getTime() + tickMs };
-          save();
-          return { fired: false, reason: gate.reason };
-        }
+        const lighter = !state.paused && !isQuiet() && !isChatting();
+        if (!lighter) return skip(at, gate.reason);
         dueOnly = true;
       }
 
       const picked = await pick({ level, now: at, sentKeys: [...state.sentKeys], ...(dueOnly ? { dueOnly: true } : {}) });
       const item = dueOnly && picked?.kind !== "due" ? null : picked;
-      if (dueOnly && !item) {
-        lastReason = gate.reason;
-        state = { ...state, nextFireAt: at.getTime() + tickMs };
-        save();
-        return { fired: false, reason: gate.reason };
-      }
+      if (dueOnly && !item) return skip(at, gate.reason);
       if (!item || typeof item.key !== "string" || typeof item.text !== "string") {
         lastReason = "nothing-to-say";
         state = { ...state, nextFireAt: at.getTime() + tickMs };
@@ -336,14 +339,18 @@ export function createProactiveScheduler({
     }
   }
 
-  function start() {
-    if (!stopped) return;
+  function arm() {
     stopped = false;
     timer = setInterval(() => {
       void tick();
     }, tickMs);
     // 不要让调度器把宿主进程的退出拖住。
     timer.unref?.();
+  }
+
+  function start() {
+    if (!stopped) return;
+    arm();
     // 启动时立刻跑一次：合盖一整晚之后不该再等一个完整 tick。
     void tick();
   }
@@ -353,6 +360,10 @@ export function createProactiveScheduler({
     if (timer) clearInterval(timer);
     timer = null;
   }
+
+  // T-179: with proactive messages off the host does not call start(), and user reminders still
+  // need the timer. No immediate tick: what pick/deliver read may not exist yet.
+  if (!enabled) arm();
 
   return {
     file,

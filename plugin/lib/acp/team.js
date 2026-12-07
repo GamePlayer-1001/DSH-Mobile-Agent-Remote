@@ -12,6 +12,12 @@
  *                      once; per parent session at most MAX_PENDING_DELEGATIONS cards wait on the phone and at most
  *                      MAX_DELEGATIONS_PER_HOUR are asked in an hour (lib/acp/hub.js); one call (`POST /agents/stop-tree`)
  *                      ends the whole tree.
+ *                      The call returns within DELEGATE_WAIT_MS (lib/acp/hub.js) even when the user has not answered
+ *                      yet or the sub-session is still working: Codex ends an MCP call after 300 s and progress
+ *                      notifications do not extend it (docs/research/acp/delegation-timeout-2026-12-04.md). The reply
+ *                      then names the task, and the agent fetches the answer with
+ *   team_wait          wait for a delegated task's answer (again at most DELEGATE_WAIT_MS per call). Read-only
+ *                      (`readOnlyHint`): Codex asks the phone for each MCP call unless the tool says it is read-only.
  *   team_board_read    the shared task board
  *   team_board_post    add a task or change its status
  *
@@ -46,10 +52,11 @@ const TOOLS = [
 		name: "team_agents",
 		description: "dsh-team: list the other coding agents (for example Claude, Codex, Gemini) on this computer that you may delegate a task or subtask to. Team, agents, delegate, hand off, who can help.",
 		inputSchema: { type: "object", properties: {} },
+		annotations: { readOnlyHint: true },
 	},
 	{
 		name: "team_delegate",
-		description: "dsh-team: delegate a task or subtask to another coding agent on this computer (for example Claude or Codex; see team_agents) and get its answer back. Hand off work to a sub-agent, ask another agent for a review. The user approves each delegation on their phone.",
+		description: "dsh-team: delegate a task or subtask to another coding agent on this computer (for example Claude or Codex; see team_agents) and get its answer back. Hand off work to a sub-agent, ask another agent for a review. The user approves each delegation on their phone. If the answer is not ready within a few minutes, you get a taskId: call team_wait with it.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -62,9 +69,16 @@ const TOOLS = [
 		},
 	},
 	{
+		name: "team_wait",
+		description: "dsh-team: wait for the answer of a task you delegated with team_delegate (give its taskId). Returns the answer, or says it is still waiting for the user's approval or still running: then call team_wait again.",
+		inputSchema: { type: "object", properties: { taskId: { type: "string", description: "the taskId team_delegate returned" } }, required: ["taskId"] },
+		annotations: { readOnlyHint: true },
+	},
+	{
 		name: "team_board_read",
 		description: "dsh-team: read the shared team task board.",
 		inputSchema: { type: "object", properties: {} },
+		annotations: { readOnlyHint: true },
 	},
 	{
 		name: "team_board_post",
@@ -79,8 +93,9 @@ const TOOLS = [
 		},
 	},
 ];
-/** The tools a session at this depth gets: a delegated session (depth 1) cannot delegate. */
-export const toolsFor = (depth) => TOOLS.filter((t) => depth === 0 || t.name !== "team_delegate");
+/** The tools a session at this depth gets: a delegated session (depth 1) cannot delegate (nor wait for a delegation). */
+const DELEGATING = new Set(["team_delegate", "team_wait"]);
+export const toolsFor = (depth) => TOOLS.filter((t) => depth === 0 || !DELEGATING.has(t.name));
 
 /**
  * One short line after a session's first prompt (Codex hides MCP tools behind `tool_search`). After, not before: an

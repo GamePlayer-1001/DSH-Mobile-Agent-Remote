@@ -12,7 +12,9 @@
  *
  * Push rules: at most one per outage; at most one per 6 hours; and a new one only after the link was
  * back online for at least 10 minutes since the last one. Clock and timers are injectable.
+ * T-183: each phone gets the text in its own language (`copy`); the two-language constants stay for callers without it.
  */
+import { offlineCopy } from "../push-copy.js";
 
 export const OUTAGE_AFTER_MS = 5 * 60_000;
 export const CHECK_EVERY_MS = 30_000;
@@ -70,7 +72,7 @@ export function createOfflineWatch({ connector, devices, demand, phonePush, log 
 		if (outageSince !== null && t - outageSince >= OUTAGE_AFTER_MS && !pushedThisOutage && armed && phonePush?.active && (lastPushAt === null || t - lastPushAt >= PUSH_GAP_MS)) {
 			pushedThisOutage = true; lastPushAt = t; armed = false;
 			const minutes = Math.max(1, Math.floor((t - outageSince) / 60_000));
-			void Promise.resolve(phonePush.notify({ kind: "failed", title: OFFLINE_TITLE, body: offlineBody(minutes) })).catch(() => 0);
+			void Promise.resolve(phonePush.notify({ kind: "failed", title: OFFLINE_TITLE, body: offlineBody(minutes), copy: offlineCopy(minutes) })).catch(() => 0);
 		}
 	};
 
