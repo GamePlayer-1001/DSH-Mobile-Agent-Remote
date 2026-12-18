@@ -59,13 +59,14 @@ const LLM_REQUEST_TYPE_PATTERN = /(?:^|[/-])llm-request$/;
  * T-107: ids of user messages sent from a wrist (watch notification, watch app) or a lock-screen text reply, so the
  * app can mark them "from watch". In memory only and bounded; the host's `source.via` is used when it keeps it.
  */
-const WRIST_MESSAGE_IDS = new Set();
-export function markWristMessage(id) {
+const WRIST_MESSAGE_IDS = new Map(); // id -> dictated (`voice: true` on the timeline message)
+export function markWristMessage(id, { voice = false } = {}) {
 	if (typeof id !== "string" || id === "") return;
-	WRIST_MESSAGE_IDS.add(id);
-	if (WRIST_MESSAGE_IDS.size > 500) WRIST_MESSAGE_IDS.delete(WRIST_MESSAGE_IDS.values().next().value);
+	WRIST_MESSAGE_IDS.set(id, voice);
+	if (WRIST_MESSAGE_IDS.size > 500) WRIST_MESSAGE_IDS.delete(WRIST_MESSAGE_IDS.keys().next().value);
 }
 export const isWristMessage = (message) => message?.source?.via === "wrist" || WRIST_MESSAGE_IDS.has(message?.id);
+export const isWristVoiceMessage = (message) => WRIST_MESSAGE_IDS.get(message?.id) === true;
 
 export const isTimelineRecord = (event) => Boolean(
 	event
@@ -349,6 +350,7 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 						? { sourceKind: message.source.kind }
 						: {}),
 					...(isWristMessage(message) ? { via: "wrist" } : {}),
+					...(isWristVoiceMessage(message) ? { voice: true } : {}),
 					...(images.length ? { images } : {}),
 					...(files.length ? { files } : {}),
 				},
@@ -360,8 +362,9 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 			if (!message || typeof message !== "object") return { seq, type };
 			// v3.0.0(版本二)：嵌套收集——tool-result 内的图片块（read_image 等工具结果）也要带出
 			const images = imagesOfNested(message.content);
-			// 需求变更（issue #1）：assistant 产出文件的元数据不再下发——时间线不提供该下载入口。
-			// 用户自己的附件仍走 user/message 分支的 files（保留）。
+			// T-154: files the assistant hands over (name, path, type, size; never bytes). The phone reads them through
+			// /files or /attachment, which refuse protected paths (D55); this reverses the old "issue #1" drop.
+			const files = filesOfNested(message.content);
 			// 思维链正文：下发给移动端做可折叠「思维链」块（空则不发送该字段）
 			const reasoning = reasoningText(message.content);
 			return {
@@ -376,6 +379,7 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 					reasoningChars: reasoningChars(message.content),
 					...(reasoning === "" ? {} : { reasoning: clampText(reasoning, 20000) }),
 					...(images.length ? { images } : {}),
+					...(files.length ? { files: files.slice(0, MAX_PRESENTED_FILES) } : {}),
 					...(data.usage === void 0 ? {} : { usage: data.usage }),
 				},
 			};
@@ -418,7 +422,8 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 			const images = Array.isArray(data.images)
 				? data.images.map(imageMetaOf).filter(Boolean).slice(0, 20)
 				: [];
-			// 需求变更（issue #1）：工具产出文件的元数据不再下发（时间线不提供该下载入口）。
+			// T-154: files a tool produces go out again as metadata (see assistant/message above).
+			const files = filesOfNested([{ files: data.files ?? [] }, blocks]);
 			for (const b of blocks) {
 				if (!b || typeof b !== "object") continue;
 				const inner = Array.isArray(b.content) ? b.content : [b];
@@ -445,6 +450,7 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 					isError,
 					text: clampText(text, compactTools && !isError ? 512 : 2000),
 					...(images.length ? { images: images.slice(0, 20) } : {}),
+					...(files.length ? { files: files.slice(0, MAX_PRESENTED_FILES) } : {}),
 				},
 			};
 		}

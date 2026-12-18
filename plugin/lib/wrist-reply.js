@@ -12,12 +12,15 @@
 import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { validateQuestionAnswers } from "./api-helpers.js";
 import { markWristMessage } from "./timeline.js";
+import { wristCopy } from "./push-copy.js";
 
-/** Push copy when the session has ended. The plugin's push copy has no language of its own: English and Chinese. */
+/** Push copy when the session has ended, for a caller without `copy` (T-183: each phone gets its own language). */
 export const NOT_SENT_TITLE = "Watch message not sent · 手表上的消息没有发出";
 export const NOT_SENT_BODY = "The session has ended, so this message was not sent. 这个会话已经结束，这句话没有发送。";
 /** The relay already told the sender it was accepted, so a failed delivery has to be said here. */
 export const FAILED_BODY = "This message could not be delivered (the session may be busy). Open the app to send it again. 这句话没有送达（会话可能正忙），请打开应用重新发送。";
+/** T-107 rest: the agent waits on several questions at once. */
+export const SEVERAL_BODY = "This question has several parts, which one reply can't answer. Open the app to answer it. 这个问题有好几部分，一句回复答不了。请打开应用作答。";
 
 /**
  * Wrist message ids already taken by either path (live `/api/send` or the relay answer), bounded and timed.
@@ -82,12 +85,20 @@ export function createWristSeen({ max = 512, ttlMs = 15 * 60_000, waitMs = 20_00
 
 /**
  * A reply to "needs you" while the agent asks ONE question: it is that question's answer (free text). The agent is
- * blocked in ask_user, so a queued follow-up would reach it only after the question timed out. More than one pending
- * question cannot be answered by one sentence: false, and the text is queued as before.
+ * blocked in ask_user, so a queued follow-up would reach it only after the question timed out.
+ *
+ * T-107 rest, a design limit: when the session waits on several questions (one prompt with several, or several
+ * prompts), the reply answers none of them and is not queued either (it would only reach the agent after the
+ * questions time out): "several", and the sender says so ("open the app to answer it"). Asking them one at a time
+ * on the wrist was weighed and left out: those prompts are forms (choices, several selections) that dictation can't
+ * fill, and it would take a question-by-question push and answer state on four platforms for a rare case. The
+ * watch offers no reply for such a prompt (dsh-mobile-app wristItemsFor); the phone's form answers it.
+ * @returns {true | false | "several"} true: answered; false: no question waiting (queue it); "several": refuse.
  */
 export function answerOnlyQuestion(pendingQuestions, finishQuestion, sessionId, text) {
 	const mine = [...pendingQuestions.values()].filter((e) => e.sessionId === sessionId);
-	if (mine.length !== 1 || mine[0].questions?.length !== 1) return false;
+	if (mine.length === 0) return false;
+	if (mine.length > 1 || mine[0].questions?.length !== 1) return "several";
 	const answers = [{ id: mine[0].questions[0].id, selected: [], custom: text }];
 	return validateQuestionAnswers(mine[0].questions, answers).ok && finishQuestion(mine[0], { answers });
 }
@@ -102,33 +113,37 @@ export async function claimWrist(seen, id) {
 }
 
 export function createWristSender({ ctx, resumeDormantAgent, heldQueue, heldOf, persistHeld, broadcastQueue, notify, seen = null, answer = () => false, hub = () => null }) {
-	return async (sessionId, text, id) => {
+	// T-148: `voice` (a watch app's dictation, from the sealed answer) keeps the "from watch, voice" mark.
+	return async (sessionId, text, id, { voice = false } = {}) => {
 		if (seen && !(await claimWrist(seen, id))) return true; // the live link delivered this reply
 		try {
-			const sent = await deliver(sessionId, text);
+			const sent = await deliver(sessionId, text, voice === true);
 			seen?.done(id);
 			return sent;
 		} catch (err) {
 			seen?.release(id);
-			void Promise.resolve(notify({ kind: "failed", title: NOT_SENT_TITLE, body: FAILED_BODY, sid: sessionId })).catch(() => 0);
+			void Promise.resolve(notify({ kind: "failed", title: NOT_SENT_TITLE, body: FAILED_BODY, sid: sessionId, copy: wristCopy("failed") })).catch(() => 0);
 			throw err;
 		}
 	};
-	function ended(sessionId) {
-		void Promise.resolve(notify({ kind: "failed", title: NOT_SENT_TITLE, body: NOT_SENT_BODY, sid: sessionId })).catch(() => 0);
+	function ended(sessionId, which = "ended") {
+		const body = which === "several" ? SEVERAL_BODY : NOT_SENT_BODY;
+		void Promise.resolve(notify({ kind: "failed", title: NOT_SENT_TITLE, body, sid: sessionId, copy: wristCopy(which) })).catch(() => 0);
 		return false;
 	}
-	async function deliver(sessionId, text) {
+	async function deliver(sessionId, text, voice) {
 		if (sessionId.startsWith("acp:")) return hub()?.sendFromPush?.(sessionId, text) === true || ended(sessionId);
-		if (answer(sessionId, text)) return true;
+		const asked = answer(sessionId, text);
+		if (asked === "several") return ended(sessionId, "several"); // T-107 rest: not queued behind the questions
+		if (asked) return true;
 		const agents = ctx.get("agents");
 		let agent = agents?.get(sessionId);
 		if (!agent && agents) agent = (await Promise.resolve(resumeDormantAgent(sessionId)).catch(() => null))?.agent;
 		if (!agent) return ended(sessionId);
 		const message = createUserMessage({ content: [{ type: "text", text }], source: { kind: "user", via: "wrist" } });
-		markWristMessage(message.id);
+		markWristMessage(message.id, { voice });
 		if (agent.status === "running") {
-			heldQueue.set(agent.id, [...heldOf(agent.id), { id: message.id, text, at: Date.now(), via: "wrist" }]);
+			heldQueue.set(agent.id, [...heldOf(agent.id), { id: message.id, text, at: Date.now(), via: "wrist", ...(voice ? { voice: true } : {}) }]);
 			persistHeld();
 			broadcastQueue(agent.id);
 		} else agent.followup(message);

@@ -179,10 +179,8 @@ export const Config = z.object({
 			// v2.9.0 review(M#7)：port 合法区间 1-65535（0=随机端口会与上报地址错位），host 非空
 			port: z.number().min(1).max(65535).default(3080),
 			host: z.string().min(1).default("0.0.0.0"),
-			// Audit 2026-12-02 (T-25/T-71, D-14(d)): what the token sent in clear from another device may still do while
-			// the encrypted LAN path exists. "auto": never files or push registration; the rest only on installs that
-			// may still have an old-QR phone (lib/lan-plaintext.js). "refuse": nothing. "allow": everything (the old behaviour).
-			plainToken: z.union([z.const("auto"), z.const("allow"), z.const("refuse")]).default("auto"),
+			// D44 / T-127: no setting for the token in clear from another device any more; it is always refused (403
+			// lan-encrypted-required). An old `plainToken` key in a profile is ignored.
 		})
 		.default({}),
 	/**
@@ -211,8 +209,8 @@ export const Config = z.object({
 		.default({}),
 	/**
 	 * P2P 直连（T-43，免费；3.4.1 起默认打开）：手机经加密信令连接发来 offer，电脑用 werift 应答，
-	 * 数据通道上再跑一遍全新的 Noise IK 会话（不信任 DTLS）。werift 是插件的正常依赖、随插件安装（桌面版的插件页
-	 * 不接受非插件包，可选 peer 依赖让桌面版用户无从安装）；万一加载失败自动保持关闭，插件照常加载。
+	 * 数据通道上再跑一遍全新的 Noise IK 会话（不信任 DTLS）。werift 随插件安装（桌面版的插件页
+	 * 不接受非插件包，可选 peer 依赖让桌面版用户无从安装；T-87 起只带它自带的 ESM 打包文件 vendor/werift/，不带 12 MB 的 mediabunny）；万一加载失败自动保持关闭，插件照常加载。
 	 * 只有手机发起时才用到：没开 P2P 的 App 不会发 offer，打开它只是让电脑在信令里声明支持。
 	 * `stun` 只用来发现公网地址；候选地址只在加密信令里传，不经我们的服务器明文。
 	 */
@@ -331,6 +329,9 @@ export const Config = z.object({
 	 * 与推送的区别：推送是"任务状态变了，告诉你一声"；主动消息是"它自己想起来要说话"。
 	 * 后者必须有上限与闸门，否则很快变成骚扰，用户第一件事就是永久关掉它。
 	 *
+	 * Reminders the user created (/api/reminders) are not covered by this switch (T-179): they go
+	 * out when due even with it off; quiet hours and typing still hold them.
+	 *
 	 * `enabled` 默认 **false**：功能存在但默认不自己开口。用户没答应过"你可以主动找我"，
 	 * 就不该在升级后突然开始收到消息——与记忆库默认关闭同理。
 	 */
@@ -363,11 +364,36 @@ export const Config = z.object({
 	 * (changed files, test/build commands with their exit status, the agent's last reply). Off: nothing is noted or
 	 * sent and `/bootstrap` does not list `turn-result`, exactly as 3.5.x. Results stay in memory, never on disk.
 	 */
+	/**
+	 * Image thumbnails in chat (T-129, lib/attachment-serve.js). On: `/attachment?variant=thumb` answers an image above
+	 * 200 KB with a JPEG of at most 480 px made by the computer's own image tool. Off: the original is always sent.
+	 */
+	attachmentThumbs: z
+		.object({
+			enabled: z.boolean().default(true),
+		})
+		.default({}),
 	turnResult: z
 		.object({
 			enabled: z.boolean().default(true),
 		})
 		.default({}),
+	/**
+	 * Token history (T-135): token use by day, agent and model in `<state dir>/usage-history.json`, for the phone's
+	 * usage page (`GET /api/usage/history`, feature `usage-history`). Off: nothing is recorded or read, the route
+	 * answers 404 and the feature is not listed. Nothing is sent anywhere but the phone.
+	 */
+	usageHistory: z
+		.object({
+			enabled: z.boolean().default(true),
+		})
+		.default({}),
+	/**
+	 * Quota per agent (T-134, lib/quota/): `GET /api/quota/agents`, feature `agent-quota`, 20% / 5% pushes. Read
+	 * only through each agent's own official program or documented API (docs/research/quota-sources-2026-12-03.md).
+	 * `codexConnect`: also read Codex through dsh-codex-connect's undocumented route (owner's call; off).
+	 */
+	quota: z.object({ enabled: z.boolean().default(true), codexConnect: z.boolean().default(false) }).default({}),
 	/**
 	 * Break reminder (T-15, plan §5.7, D10). After 2 hours of continuous activity from any client
 	 * (a gap of 10 minutes or more starts the count again) the PC sends one reminder: an SSE
@@ -414,6 +440,15 @@ export const Config = z.object({
 	keepAwake: z
 		.object({
 			enabled: z.boolean(),
+		})
+		.default({}),	/**
+	 * "Seems stuck" alert (T-130): a session whose turn runs but which has produced nothing for `minutes` gets one
+	 * notification, at most one per session per hour. On unless `enabled` is false; `minutes` defaults to 15.
+	 */
+	stallAlert: z
+		.object({
+			enabled: z.boolean(),
+			minutes: z.number().min(2).max(24 * 60),
 		})
 		.default({}),
 });

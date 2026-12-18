@@ -97,11 +97,10 @@ export function createMemoryRoutes({ store, wipe = () => 0, onDeleteAll = () => 
     }
     if (lookup.kind !== "ok") {
       // 记忆是可选的：打不开时其它功能照常，这一块明确不可用并带上原因。
-      const reason =
-        lookup.kind === "off"
-          ? "记忆未启用"
-          : `记忆库打不开：${lookup.error?.message ?? lookup.error}`;
-      sendError(res, 503, "memory-unavailable", reason);
+      // T-148: `error` is the stable code the app words in its own language; `detail` stays readable
+      // for apps that only show it.
+      if (lookup.kind === "off") sendError(res, 503, "memory-off", "记忆未启用 / Memory is off");
+      else sendError(res, 503, "memory-unavailable", `记忆库打不开：${lookup.error?.message ?? lookup.error}`);
       return;
     }
     const s = lookup.store;

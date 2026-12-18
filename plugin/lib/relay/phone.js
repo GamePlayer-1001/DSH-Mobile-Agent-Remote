@@ -101,8 +101,8 @@ export class PhoneSession {
 /**
  * @param {{ relayUrl:string, room:string, pcPub:Uint8Array, device:{priv:Uint8Array,pub:Uint8Array},
  *           name?:string, otp?:string, WebSocketImpl?:Function, timeoutMs?:number, resume?:boolean, lan?:boolean,
- *           signal?:boolean, mode?:"standby"|"bulk" }} o
- *   mode:"standby"：待命会话（握手负载 mode:"standby"；走收费的中继，不顶替也不被顶替，第一个请求后转正，见 connector.js）。
+ *           signal?:boolean, mode?:"bulk" }} o
+ *   mode:"bulk"：大文件会话（T-48，握手负载 mode:"bulk"，见 connector.js）。
  *   signal：开一条 P2P 信令连接（T-26）：地址带 `?mode=signal`，握手负载带 `mode:"signal"`，之后只收发
  *   SIGNAL 帧（phone.signal() / phone.signals / phone.onSignal）。
  *   kind:"computer"：一台电脑以电脑身份连另一台（T-94，lib/peer/）；对方只会把它升为电脑，不会降为手机。
@@ -112,7 +112,7 @@ export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", ot
 		const phone = new PhoneSession();
 		// lan：电脑 LAN 桥上的局域网加密通道（T-25），路径不带房间号（房间号只在 Noise 的序言里）
 		const base = trimTrailingSlashes(relayUrl);
-		const query = [resume || signal || mode === "standby" || mode === "bulk" ? "v=2" : "", signal ? "mode=signal" : ""].filter(Boolean).join("&");
+		const query = [resume || signal || mode === "bulk" ? "v=2" : "", signal ? "mode=signal" : ""].filter(Boolean).join("&");
 		const ws = new WebSocketImpl(lan ? `${base}/v1/lan` : `${base}/v1/guest/${room}${query ? `?${query}` : ""}`);
 		ws.binaryType = "arraybuffer";
 		phone.ws = ws;
@@ -138,7 +138,7 @@ export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", ot
 			noise = new NoiseInitiator({ s: device, rs: pcPub, prologue: enc.encode(`DSH-RELAY/1|${room}`) });
 			stage = "handshake";
 			phone._setState("handshake");
-			ws.send(noise.writeMessage1(enc.encode(JSON.stringify({ v: 1, name, ...(kind ? { kind } : {}), ...(signal ? { mode: "signal" } : mode === "standby" || mode === "bulk" ? { mode } : {}), ...(otp && !opened && !signal && !mode ? { otp } : {}) }))));
+			ws.send(noise.writeMessage1(enc.encode(JSON.stringify({ v: 1, name, ...(kind ? { kind } : {}), ...(signal ? { mode: "signal" } : mode === "bulk" ? { mode } : {}), ...(otp && !opened && !signal && !mode ? { otp } : {}) }))));
 			if (opened) {
 				clearTimeout(phone._rehandshakeTimer);
 				phone._rehandshakeTimer = setTimeout(() => phone.close(4408, "re-handshake timeout"), timeoutMs);

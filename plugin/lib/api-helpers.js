@@ -3,6 +3,7 @@
  * 从 lib/index.js 原样拆出（行为不变）。
  */
 import { extname } from "node:path";
+import { redactUrlSecrets } from "./url-secrets.js";
 
 /** 主机绝对路径脱敏（v3.1.5 S7）：抹掉 POSIX 多段路径与 Windows 盘符路径。
  *  宿主错误 message 常带工作区/会话/设置文件路径。此前只在服务端日志与推送里用过，
@@ -12,6 +13,14 @@ import { extname } from "node:path";
 const REDACT_PATH_PATTERN = /(?:\/[\p{L}\p{N}\p{M}_.~@+-]+){2,}|[A-Za-z]:\\[^\s"']*/gu;
 /** A-45: a quoted absolute path (how Node's fs errors print it) is removed whole, spaces and all. */
 const REDACT_QUOTED_PATH = /(['"`])(?:\/|[A-Za-z]:\\)[^'"`\n]*\1/g;
+
+/** T-182: removes the API key just submitted, any Bearer token and keys inside URL paths from an error text. Host and
+ *  fetch errors can quote the whole request header or address. */
+export function redactSecretText(value, secret = "") {
+	let text = String(value ?? "");
+	if (secret.length >= 4) text = text.split(secret).join("<redacted>");
+	return redactUrlSecrets(text.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer <redacted>"));
+}
 
 export function redactPathText(value) {
 	return String(value ?? "")

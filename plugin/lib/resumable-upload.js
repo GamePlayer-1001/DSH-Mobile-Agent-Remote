@@ -1,18 +1,33 @@
 /** Authenticated, device-bound binary uploads. Checkpoints and commit receipts survive host restarts. */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, constants as F, existsSync, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, constants as F, existsSync, fchmodSync, fchownSync, fstatSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, statfsSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { open as openAsync } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
 import { fileSha256 } from "./file-digest.js";
 import { isProtectedFile, isProtectedPath, isStillAt, realPathOf, removeCreatedEntry } from "./protected-paths.js";
 import { sendError, sendJson } from "./http-util.js";
 
-export const UPLOAD_LIMITS = Object.freeze({ fileBytes: 48 * 1024 * 1024, chunkBytes: 256 * 1024, activePerOwner: 4, activeTotal: 32, stagedBytes: 512 * 1024 * 1024, receipts: 256, ttlMs: 24 * 60 * 60 * 1000 });
+/**
+ * T-117: no per-file limit (fileBytes stays only as a test seam). One file is bounded by the staging total (4 GiB of
+ * unfinished uploads) and by the free space of both disks, less `diskReserveBytes`. The expiry slides with each chunk.
+ */
+export const UPLOAD_LIMITS = Object.freeze({ fileBytes: Number.MAX_SAFE_INTEGER, chunkBytes: 256 * 1024, activePerOwner: 4, activeTotal: 32, stagedBytes: 4 * 1024 * 1024 * 1024, receipts: 256, ttlMs: 24 * 60 * 60 * 1000, diskReserveBytes: 64 * 1024 * 1024 });
 const ID = /^[a-f0-9]{32}$/;
 const HASH = /^[a-f0-9]{64}$/;
 /** Commit failures that no retry of the same task can get past: choosing the file again starts a new one. */
-const PERMANENT = new Set(["upload-target-changed", "upload-workspace-changed", "upload-checksum", "upload-target-readonly", "path-protected", "link-not-allowed", "not-a-file"]);
+const PERMANENT = new Set(["upload-checkpoint-lost", "upload-target-changed", "upload-workspace-changed", "upload-checksum", "upload-target-readonly", "path-protected", "link-not-allowed", "not-a-file"]);
 const DORMANT_CWD_MS = 60_000;
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
+/** A full disk (or quota) is said as such; the phone stops retrying and tells the user. */
+const diskFull = (e) => { if (e?.code === "ENOSPC" || e?.code === "EDQUOT") fail(507, "upload-disk-full"); throw e; };
+/** Free bytes for this user on the disk holding `path`; unknown (no statfs here) never blocks an upload. */
+function freeBytesAt(path) {
+  try { const s = statfsSync(path); return s.bavail * s.bsize; } catch { return Infinity; }
+}
+/** The file mode a new file gets from this process (a worker thread cannot ask: the usual 022). */
+function umask() { try { return process.umask(); } catch { return 0o022; } }
+/** Uploads hash whole files, whatever their size (lib/file-digest.js keeps its cap for downloads). */
+const UNLIMITED = { maxBytes: Infinity };
 const identity = (s) => ({ dev: s.dev, ino: s.ino, size: s.size, mtimeMs: s.mtimeMs, ctimeMs: s.ctimeMs });
 const sameFile = (a, b) => a && b && a.dev === b.dev && a.ino === b.ino;
 const sameVersion = (a, b) => a === null ? b === null : sameFile(a, b) && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
@@ -61,8 +76,13 @@ export function readUploadChunk(req, limit = UPLOAD_LIMITS.chunkBytes) {
 }
 
 export class ResumableUploads {
-  constructor({ dir, workspace, now = Date.now, limits = {}, afterPublish, cleanupMs = 15 * 60 * 1000 } = {}) {
+  /**
+   * `freeBytes(path)` and `moveStaged` (true / false / undefined = same disk) are test seams: a full disk, and the
+   * copy used when the private upload folder and the workspace are on different disks.
+   */
+  constructor({ dir, workspace, now = Date.now, limits = {}, afterPublish, cleanupMs = 15 * 60 * 1000, freeBytes = freeBytesAt, moveStaged } = {}) {
     this.dir = dir; this.workspace = workspace; this.now = now; this.limits = { ...UPLOAD_LIMITS, ...limits };
+    this.freeBytes = freeBytes; this.moveStaged = moveStaged;
     this.afterPublish = afterPublish; // Fault-injection seam: test a host crash after atomic publication.
     this.locks = new Map();
     this.cleanupMs = cleanupMs; this.cleanupTimer = null; this.orphanBytes = 0;
@@ -105,6 +125,7 @@ export class ResumableUploads {
             !Number.isSafeInteger(task.expiresAt) || task.expiresAt < 0 ||
             typeof task.sha256 !== "string" || !HASH.test(task.sha256) ||
             typeof task.sessionId !== "string" || typeof task.name !== "string" ||
+            (task.folder !== undefined && typeof task.folder !== "string") ||
             typeof task.dir !== "string" || typeof task.target !== "string") fail(503, "upload-state-invalid");
         return task;
       } finally { closeSync(fd); }
@@ -176,6 +197,32 @@ export class ResumableUploads {
   removeStaged(task) {
     return Boolean(task.publishTemp && task.publishedIdentity && removeCreatedEntry(task.publishTemp, task.publishedIdentity));
   }
+  /**
+   * Takes a staging copy back out of the workspace. A copy made by moving the received bytes (same disk) is moved
+   * back, so a failed or interrupted commit keeps what the phone sent; a real copy is removed. True when it was there.
+   */
+  unstage(task) {
+    const part = this.filename(task.id, "part");
+    if (task.publishTemp && task.publishedIdentity && !existsSync(part)) {
+      try {
+        const st = lstatSync(task.publishTemp);
+        if (sameFile(st, task.publishedIdentity) && isStillAt(task.publishTemp, st)) {
+          renameSync(task.publishTemp, part);
+          return true;
+        }
+      } catch (e) { if (e.code !== "ENOENT") throw e; }
+    }
+    return this.removeStaged(task);
+  }
+  /** Room on both disks for `size` more bytes; the workspace counts only when staging has to copy there. */
+  checkSpace(size, dir) {
+    const need = size + this.limits.diskReserveBytes;
+    if (this.freeBytes(this.dir) < need || (!this.sameDisk(dir) && this.freeBytes(dir) < need)) fail(507, "upload-disk-full");
+  }
+  sameDisk(dir) {
+    if (this.moveStaged !== undefined) return this.moveStaged;
+    try { return statSync(this.dir).dev === statSync(dir).dev; } catch { return false; }
+  }
   discard(task) {
     if (task.state !== "committed") this.removeStaged(task);
     for (const suffix of ["part", "json"]) try { unlinkSync(this.filename(task.id, suffix)); } catch (e) { if (e.code !== "ENOENT") throw e; }
@@ -207,10 +254,16 @@ export class ResumableUploads {
     }
     if (full()) fail(429, "upload-capacity");
   }
-  async resolveTarget(sessionId, name) {
-    if (typeof sessionId !== "string" || !sessionId || sessionId.length > 256) fail(400, "bad-session-id");
+  /**
+   * D70 (`upload-to-folder`): `folder` is a folder the phone browsed to, anywhere on the computer but protected paths
+   * (the same trust as listing it); without it the file goes to the session's workspace.
+   */
+  async resolveTarget(sessionId, name, folder) {
+    if (folder !== undefined) {
+      if (typeof folder !== "string" || !folder || folder.length > 4096 || folder.includes("\0") || !isAbsolute(folder)) fail(400, "bad-folder");
+    } else if (typeof sessionId !== "string" || !sessionId || sessionId.length > 256) fail(400, "bad-session-id");
     if (typeof name !== "string" || !name.trim() || name !== name.trim() || name === "." || name === ".." || /[\\/:*?"<>|\0]/.test(name) || name.length > 255) fail(400, "invalid-name");
-    const requested = await this.workspace(sessionId);
+    const requested = folder ?? await this.workspace(sessionId);
     if (typeof requested !== "string" || !requested) fail(404, "workspace-not-found");
     const dir = realPathOf(requested);
     if (isProtectedPath(dir) || isProtectedPath(join(dir, name))) fail(403, "path-protected");
@@ -219,7 +272,7 @@ export class ResumableUploads {
     return { dir, target: join(dir, name), directoryIdentity: identity(st) };
   }
   async checkTarget(task) {
-    const current = await this.resolveTarget(task.sessionId, task.name);
+    const current = await this.resolveTarget(task.sessionId, task.name, task.folder);
     if (current.dir !== task.dir || !sameFile(current.directoryIdentity, task.directoryIdentity)) fail(409, "upload-workspace-changed");
     return current;
   }
@@ -227,13 +280,15 @@ export class ResumableUploads {
     return { ok: true, id: task.id, state: task.state, offset: task.offset, size: task.size, sha256: task.sha256, chunkBytes: this.limits.chunkBytes, expiresAt: task.expiresAt, ...(task.result ? { result: task.result } : {}) };
   }
   async create(body, owner, quotaOwner = owner) {
-    const { id, sessionId, name, size, sha256 } = body;
+    const { id, name, size, sha256 } = body;
+    const folder = body.folder ?? undefined, sessionId = folder === undefined ? body.sessionId : "";
     if (typeof id !== "string" || !ID.test(id) || typeof sha256 !== "string" || !HASH.test(sha256) || !Number.isSafeInteger(size) || size < 0 || size > this.limits.fileBytes) fail(400, "bad-upload-metadata");
+    if (size > this.limits.stagedBytes) fail(413, "upload-too-large");
     return this.locked("create", () => this.locked(id, async () => {
       this.root();
       if (existsSync(this.filename(id))) {
         const old = this.load(id); this.authorize(old, owner);
-        if (old.sessionId !== sessionId || old.name !== name || old.size !== size || old.sha256 !== sha256) fail(409, "upload-id-conflict");
+        if (old.sessionId !== sessionId || old.folder !== folder || old.name !== name || old.size !== size || old.sha256 !== sha256) fail(409, "upload-id-conflict");
         if (!old.failed) {
           // Legacy checkpoints can be migrated only after proof of the original capability.
           if (!old.quotaOwner) { old.quotaOwner = quotaOwner; this.save(old); }
@@ -242,8 +297,9 @@ export class ResumableUploads {
         this.discard(old); // The owner chose the same file again after a final failure: a new upload.
       }
       this.reserve(size, quotaOwner);
-      const target = await this.resolveTarget(sessionId, name);
-      const task = { id, owner, quotaOwner, sessionId, name, size, sha256, ...target, originalTarget: targetVersion(target.target), state: "uploading", offset: 0, expiresAt: this.now() + this.limits.ttlMs };
+      const target = await this.resolveTarget(sessionId, name, folder);
+      this.checkSpace(size, target.dir);
+      const task = { id, owner, quotaOwner, sessionId, ...(folder === undefined ? {} : { folder }), name, size, sha256, ...target, originalTarget: targetVersion(target.target), state: "uploading", offset: 0, expiresAt: this.now() + this.limits.ttlMs };
       // A process can die after creating an empty staging file but before saving creation.
       // It has no acknowledged checkpoint; retry the same creation from offset zero.
       if (existsSync(this.filename(id, "part"))) unlinkSync(this.filename(id, "part"));
@@ -277,9 +333,9 @@ export class ResumableUploads {
           return this.view(task);
         }
         if (offset !== task.offset) fail(409, "upload-offset-conflict");
-        writeFully(fd, data, offset);
-        fsyncSync(fd);
-        task.offset += data.length; this.save(task);
+        try { writeFully(fd, data, offset); fsyncSync(fd); } catch (e) { ftruncateSync(fd, task.offset); diskFull(e); }
+        // The expiry slides: a slow, long upload is never cut off while bytes keep coming.
+        task.offset += data.length; task.expiresAt = this.now() + this.limits.ttlMs; this.save(task);
         return this.view(task);
       } finally { closeSync(fd); }
     });
@@ -298,14 +354,18 @@ export class ResumableUploads {
     try {
       fd = openSync(task.target, F.O_RDONLY | (F.O_NOFOLLOW ?? 0) | (F.O_NONBLOCK ?? 0));
       const st = fstatSync(fd);
-      if (sameFile(st, task.publishedIdentity) && st.isFile() && st.size === task.size && isStillAt(task.target, st) && await fileSha256(fd, { path: task.target, ...identity(st) }) === task.sha256) return this.complete(task);
+      if (sameFile(st, task.publishedIdentity) && st.isFile() && st.size === task.size && isStillAt(task.target, st) && await fileSha256(fd, { path: task.target, ...identity(st) }, UNLIMITED) === task.sha256) return this.complete(task);
     } catch (e) { if (e.code !== "ENOENT") throw e; }
     finally { if (fd !== undefined) closeSync(fd); }
     // Publication has not occurred; a retry may finish it, after the same target checks.
     return task;
   }
-  /** Copies the verified bytes beside the target with the permissions the published file will have. */
-  stage(task) {
+  /**
+   * Puts the received bytes beside the target, with the permissions the published file will have. On the same disk
+   * the private file is moved (no second copy, no time spent: T-117); across disks it is copied without blocking
+   * the host. Either way the bytes are hashed again where they will be published, before the rename.
+   */
+  async stage(task) {
     // Replacing a file keeps its permission bits (and, where this process may, owner and group); a new file gets
     // what the whole-file upload gives one (0644 under the umask). Publication is an atomic rename, so other hard
     // links to a replaced file keep the old content, and extended attributes / ACLs are not carried over:
@@ -314,39 +374,67 @@ export class ResumableUploads {
     // The whole-file upload cannot write a read-only file; a rename could, so say no here too.
     if (previous && !(previous.mode & 0o222)) fail(403, "upload-target-readonly");
     const tmp = join(task.dir, `.dsh-upload-${task.id}-${randomBytes(8).toString("hex")}.tmp`);
-    const source = openSync(this.filename(task.id, "part"), F.O_RDONLY | (F.O_NOFOLLOW ?? 0));
+    const part = this.filename(task.id, "part");
+    const setMode = (fd) => {
+      if (process.platform === "win32") return;
+      if (previous) {
+        try { fchownSync(fd, previous.uid, previous.gid); }
+        catch { try { fchownSync(fd, process.getuid(), previous.gid); } catch { /* not a member: our own group */ } }
+        fchmodSync(fd, previous.mode & 0o777); // set-id bits are dropped, as a write by this user would
+      }
+    };
+    if (this.sameDisk(task.dir)) {
+      let fd;
+      try { fd = openSync(part, F.O_RDONLY | (F.O_NOFOLLOW ?? 0)); }
+      catch (e) { if (e.code === "ENOENT") fail(409, "upload-checkpoint-lost"); throw e; }
+      try {
+        const st = fstatSync(fd);
+        if (!st.isFile() || st.size !== task.size) fail(422, "upload-checksum");
+        if (previous) setMode(fd);
+        else if (process.platform !== "win32") fchmodSync(fd, 0o644 & ~umask());
+        fsyncSync(fd);
+        task.publishTemp = tmp; task.publishedIdentity = identity(fstatSync(fd));
+        this.save(task); // A crash after the move leaves a record that names the file to move back.
+      } finally { closeSync(fd); }
+      renameSync(part, tmp);
+      if (!isStillAt(tmp, lstatSync(tmp))) fail(409, "upload-workspace-changed");
+      task.state = "committing";
+      this.save(task); // Durable receipt before publication closes the lost-reply/restart ambiguity.
+      return;
+    }
+    this.checkSpace(task.size, task.dir);
+    const source = await openAsync(part, F.O_RDONLY | (F.O_NOFOLLOW ?? 0));
     let out;
     try {
-      out = openSync(tmp, F.O_WRONLY | F.O_CREAT | F.O_EXCL | (F.O_NOFOLLOW ?? 0), previous ? 0o600 : 0o644);
-      const created = fstatSync(out);
+      out = await openAsync(tmp, F.O_WRONLY | F.O_CREAT | F.O_EXCL | (F.O_NOFOLLOW ?? 0), previous ? 0o600 : 0o644);
+      const created = await out.stat();
       task.publishTemp = tmp; task.publishedIdentity = identity(created);
       if (!created.isFile() || !isStillAt(tmp, created)) fail(409, "upload-workspace-changed");
       this.save(task); // A crash while copying leaves a record that names the file to remove.
       const buffer = Buffer.alloc(1024 * 1024);
-      for (let at = 0, n; (n = readSync(source, buffer, 0, buffer.length, at)) > 0; at += n) writeFully(out, buffer.subarray(0, n), at);
-      if (previous && process.platform !== "win32") {
-        try { fchownSync(out, previous.uid, previous.gid); }
-        catch { try { fchownSync(out, process.getuid(), previous.gid); } catch { /* not a member: our own group */ } }
-        fchmodSync(out, previous.mode & 0o777); // set-id bits are dropped, as a write by this user would
-      }
-      fsyncSync(out);
-      task.state = "committing"; task.publishedIdentity = identity(fstatSync(out));
+      try {
+        for (let at = 0, n; (n = (await source.read(buffer, 0, buffer.length, at)).bytesRead) > 0; at += n) {
+          for (let done = 0; done < n; ) {
+            const { bytesWritten } = await out.write(buffer, done, n - done, at + done);
+            if (bytesWritten <= 0) fail(503, "upload-storage-unavailable");
+            done += bytesWritten;
+          }
+        }
+        setMode(out.fd);
+        await out.sync();
+      } catch (e) { diskFull(e); }
+      task.state = "committing"; task.publishedIdentity = identity(await out.stat());
       this.save(task); // Durable receipt before publication closes the lost-reply/restart ambiguity.
-    } finally { closeSync(source); if (out !== undefined) closeSync(out); }
+    } finally { await source.close(); if (out !== undefined) await out.close(); }
   }
   async publish(task) {
     await this.checkTarget(task);
     if (task.offset !== task.size) fail(409, "upload-incomplete");
     if (!sameVersion(task.originalTarget, targetVersion(task.target))) fail(409, "upload-target-changed");
     if (task.state === "uploading") {
-      this.removeStaged(task); // left by a process that died while copying
-      const fd = openSync(this.filename(task.id, "part"), F.O_RDONLY | (F.O_NOFOLLOW ?? 0));
-      try {
-        const st = fstatSync(fd);
-        if (!st.isFile() || st.size !== task.size || await fileSha256(fd, { path: this.filename(task.id, "part"), ...identity(st) }) !== task.sha256) fail(422, "upload-checksum");
-      } finally { closeSync(fd); }
+      this.unstage(task); // left by a process that died while staging: moved back, or removed
       await this.checkTarget(task);
-      this.stage(task);
+      await this.stage(task); // the whole-file hash below is the one check, made on the bytes to be published
     }
     let st;
     // The staging copy vanished and the target is not it: what happened is unknown, so nothing is published again.
@@ -355,7 +443,7 @@ export class ResumableUploads {
     const verified = openSync(task.publishTemp, F.O_RDONLY | (F.O_NOFOLLOW ?? 0));
     try {
       const current = fstatSync(verified);
-      if (!sameFile(current, st) || current.size !== task.size || await fileSha256(verified, { path: task.publishTemp, ...identity(current) }) !== task.sha256) fail(422, "upload-checksum");
+      if (!sameFile(current, st) || current.size !== task.size || await fileSha256(verified, { path: task.publishTemp, ...identity(current) }, UNLIMITED) !== task.sha256) fail(422, "upload-checksum");
     } finally { closeSync(verified); }
     await this.checkTarget(task);
     if (!sameVersion(task.originalTarget, targetVersion(task.target))) fail(409, "upload-target-changed");
@@ -367,7 +455,7 @@ export class ResumableUploads {
   abandon(task, error) {
     if (task.state === "committed") return;
     // A "committing" record whose staging copy is gone may have been published: recover() decides, later.
-    if (this.removeStaged(task) || task.state === "uploading") {
+    if (this.unstage(task) || task.state === "uploading") {
       task.state = "uploading"; delete task.publishTemp; delete task.publishedIdentity;
     }
     if (PERMANENT.has(error.code)) task.failed = error.code;

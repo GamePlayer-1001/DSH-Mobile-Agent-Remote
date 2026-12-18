@@ -28,7 +28,12 @@ function handlersFor(deps) {
 	const logger = ctx?.logger;
 	h = {
 		schedules: createScheduleRoutes({ service: () => ctx.get("schedule"), logger }),
-		search: createSessionSearchRoutes({ service: () => ctx.get("sessionQuery"), logger }),
+		search: createSessionSearchRoutes({
+			service: () => ctx.get("sessionQuery"),
+			// T-137: the Agent Hub's held histories too (read when asked: the Hub can be switched on later).
+			agentSearch: (req, q, limit) => (deps.agentHub?.enabled === true ? deps.agentHub.searchHistory?.(req, q, limit) ?? [] : []),
+			logger,
+		}),
 		find: createSessionFindRoute({
 			sessions: () => ctx.get("sessions"),
 			query: () => ctx.get("sessionQuery"),

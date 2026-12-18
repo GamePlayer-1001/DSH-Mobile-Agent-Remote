@@ -10,12 +10,18 @@
  *      switched off (`openAt: never` → SESSION_QUERY_SEARCH_DISABLED), and it matches tokens, not substrings.
  *   2. Fallback: `listSessions()` newest first, then `filterEvents(id, [{kind:'text', text}])` per session —
  *      DSH's literal, case-insensitive scan of each event's semantic text. Bounded: at most SCAN_SESSIONS
- *      sessions, SCAN_CONCURRENCY at a time, SCAN_BUDGET_MS in all; `partial: true` when it stopped early.
+ *      sessions, SCAN_CONCURRENCY at a time, SCAN_BUDGET_MS in all; `partial: true` when it stopped early, and
+ *      (T-137) `next`, a cursor the phone sends back as `cursor=` to go on from the first session not searched.
+ *
+ * T-137: the Agent Hub's sessions (`acp:<agent>:<id>`) are not DSH's, so neither way sees them. `agentSearch` adds the
+ * message text the Hub already holds (open sessions and its few recent history reads, lib/acp/hub.js
+ * `searchHistory`); it starts no agent. Only on a first page (no cursor).
  *
  * Route (under /api):
- *   GET /session-search?q=<text>&limit=<1..30>
- *     → { ok, query, mode: "index" | "scan", partial, hits: [{ id, snippet, at }] }
- *   400 bad-request (empty or > 200 characters), 503 session-search-unavailable (no sessionQuery service).
+ *   GET /session-search?q=<text>&limit=<1..30>[&cursor=<next>]
+ *     → { ok, query, mode: "index" | "scan" | "agents", partial, next: string | null, hits: [{ id, snippet, at }] }
+ *   400 bad-request (empty or > 200 characters, or a cursor that is not one), 503 session-search-unavailable (no
+ *   sessionQuery service and no Agent Hub).
  */
 import { sendError, sendJson } from "./http-util.js";
 
@@ -59,7 +65,12 @@ export function snippetAround(text, query, max = SNIPPET_MAX) {
 
 const isDisabled = (err) => err?.code === "SESSION_QUERY_SEARCH_DISABLED" || /SEARCH_DISABLED/.test(String(err?.message ?? ""));
 
-export function createSessionSearchRoutes({ service, logger, now = () => Date.now() }) {
+/** A scan cursor: where the next page starts (`offset`), and the session found there (`id`, so a list that grew at the
+ * top since still continues at the same session). Opaque to the phone. */
+const SCAN_CURSOR = /^scan:(\d{1,6}):(.{1,300})$/su;
+const scanCursor = (offset, id) => `scan:${offset}:${id}`;
+
+export function createSessionSearchRoutes({ service, agentSearch, logger, now = () => Date.now() }) {
 	const get = (fn) => {
 		try { return fn(); } catch { return undefined; }
 	};
@@ -76,17 +87,25 @@ export function createSessionSearchRoutes({ service, logger, now = () => Date.no
 				at: Number.isFinite(hit.bestMatch?.time) ? hit.bestMatch.time : null,
 			});
 		}
-		return { mode: "index", partial: Boolean(page?.nextCursor), hits };
+		// The index's own cursor is not passed on: its request shape for one is not checked against DSH (T-137).
+		return { mode: "index", partial: Boolean(page?.nextCursor), next: null, hits };
 	}
 
-	async function viaScan(svc, query, limit) {
+	async function viaScan(svc, query, limit, cursor) {
 		const started = now();
 		const records = await svc.listSessions(AbortSignal.timeout(SCAN_BUDGET_MS));
 		const ids = (Array.isArray(records) ? records : [])
 			.map((r) => r?.header?.id)
 			.filter((id) => typeof id === "string" && id);
-		const queue = ids.slice(0, SCAN_SESSIONS);
-		let partial = ids.length > queue.length;
+		// T-137: go on from the cursor's session; where it is gone, from its position.
+		let from = 0;
+		if (cursor) {
+			const at = ids.indexOf(cursor.id);
+			from = at >= 0 ? at : Math.min(cursor.offset, ids.length);
+		}
+		const queue = ids.slice(from, from + SCAN_SESSIONS).map((id, i) => ({ id, i: from + i }));
+		const done = new Set(); // positions searched to the end (a hit or none)
+		let partial = ids.length > from + queue.length;
 		const found = new Map(); // id -> hit, kept in corpus (newest-first) order below
 		// T-83: the budget was checked only between calls, so one slow session held the request (9 s seen). Each call
 		// now gets what is left of the budget; a call still running then is abandoned (its answer is ignored).
@@ -99,7 +118,7 @@ export function createSessionSearchRoutes({ service, logger, now = () => Date.no
 			while (queue.length > 0 && found.size < limit) {
 				const left = SCAN_BUDGET_MS - (now() - started);
 				if (left <= 0) { partial = true; return; }
-				const id = queue.shift();
+				const { id, i } = queue.shift();
 				try {
 					const docs = await within(svc.filterEvents(id, [{ kind: "text", text: query }]), left);
 					if (docs === TIMED_OUT) { partial = true; return; }
@@ -110,12 +129,31 @@ export function createSessionSearchRoutes({ service, logger, now = () => Date.no
 				} catch (err) {
 					logger?.debug?.(`mobile-remote: session search scan ${id}: ${err?.message ?? err}`);
 				}
+				done.add(i);
 			}
 			if (queue.length > 0) partial = true;
 		};
 		await Promise.all(Array.from({ length: SCAN_CONCURRENCY }, worker));
 		const hits = ids.filter((id) => found.has(id)).map((id) => found.get(id)).slice(0, limit);
-		return { mode: "scan", partial, hits };
+		// The next page starts at the first session not searched to the end (one abandoned mid-call comes again; a hit
+		// past it may come again too, the phone keeps one per session).
+		let first = from;
+		while (first < ids.length && done.has(first)) first++;
+		const next = partial && first < ids.length ? scanCursor(first, ids[first]) : null;
+		return { mode: "scan", partial: next !== null, next, hits };
+	}
+
+	/** The Agent Hub's hits (T-137); never fails the request. */
+	function viaAgents(req, query, limit) {
+		try {
+			const found = agentSearch?.(req, query, limit);
+			return (Array.isArray(found) ? found : [])
+				.filter((h) => typeof h?.id === "string" && h.id)
+				.map((h) => ({ id: h.id, snippet: snippetAround(h.text ?? "", query), at: Number.isFinite(h.at) ? h.at : null }));
+		} catch (err) {
+			logger?.debug?.(`mobile-remote: session search agents: ${err?.message ?? err}`);
+			return [];
+		}
 	}
 
 	return async function handleSessionSearch(req, res, rest, method, url) {
@@ -125,15 +163,36 @@ export function createSessionSearchRoutes({ service, logger, now = () => Date.no
 		if (!query || query.length > MAX_QUERY) { sendError(res, 400, "bad-request", `q must be 1..${MAX_QUERY} characters`); return true; }
 		const limitRaw = Number.parseInt(url?.searchParams?.get("limit") ?? "", 10);
 		const limit = Number.isFinite(limitRaw) ? Math.min(MAX_LIMIT, Math.max(1, limitRaw)) : 20;
+		const cursorRaw = url?.searchParams?.get("cursor") ?? "";
+		const m = cursorRaw ? SCAN_CURSOR.exec(cursorRaw) : null;
+		if (cursorRaw && !m) { sendError(res, 400, "bad-request", "cursor is not one this computer gave"); return true; }
+		const cursor = m ? { offset: Number(m[1]), id: m[2] } : null;
 		const svc = get(service);
 		const canIndex = typeof svc?.searchSessions === "function";
 		const canScan = typeof svc?.listSessions === "function" && typeof svc?.filterEvents === "function";
+		// T-137: the Agent Hub's held histories, on a first page only (a continuation is DSH's scan alone).
+		const agentHits = cursor ? [] : viaAgents(req, query, limit);
 		if (!canIndex && !canScan) {
+			if (agentSearch && !cursor) {
+				sendJson(res, 200, { ok: true, query, mode: "agents", partial: false, next: null, hits: agentHits });
+				return true;
+			}
 			sendError(res, 503, "session-search-unavailable", "this computer's DSH does not offer session search");
 			return true;
 		}
 		let result = null;
-		if (canIndex) {
+		if (cursor) {
+			// A continuation is always the scan's (only it gives a cursor).
+			if (!canScan) { sendError(res, 400, "bad-request", "nothing to continue"); return true; }
+			try {
+				result = await viaScan(svc, query, limit, cursor);
+			} catch (err) {
+				logger?.warn?.(`mobile-remote: session search failed: ${err?.message ?? err}`);
+				sendError(res, 503, "session-search-unavailable", "session search failed on this computer");
+				return true;
+			}
+		}
+		if (!result && canIndex) {
 			try {
 				result = await viaIndex(svc, query, limit);
 			} catch (err) {
@@ -153,7 +212,7 @@ export function createSessionSearchRoutes({ service, logger, now = () => Date.no
 			sendError(res, 503, "session-search-unavailable", "full-text search is switched off in this computer's DSH");
 			return true;
 		}
-		sendJson(res, 200, { ok: true, query, ...result });
+		sendJson(res, 200, { ok: true, query, ...result, hits: [...result.hits, ...agentHits] });
 		return true;
 	};
 }

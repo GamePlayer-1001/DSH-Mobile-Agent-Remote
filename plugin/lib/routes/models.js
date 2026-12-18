@@ -7,11 +7,12 @@
  */
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import { deriveKeyRef } from "../account-usage-query.js";
-import { redactPathText } from "../api-helpers.js";
+import { redactPathText, redactSecretText } from "../api-helpers.js";
 import { readSettingsSection } from "../host-compat.js";
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { projectionOf, rpcError } from "../rpc-adapter.js";
 import { NOT_HANDLED } from "./route-groups.js";
+import { trimTrailingSlashes } from "../trim-slashes.js";
 
 export async function handleModelsRoutes(deps, req, res, url, rest, method, miss) {
 	const {
@@ -321,8 +322,9 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 			}
 			await settings.mutate(ns, ops);
 			} catch (err) {
-				ctx.logger.warn(`mobile-remote: llm-providers 写入失败：${err?.message ?? err}`);
-				return error(res, err?.status ?? 400, "provider-write-failed", failureDetail(err)); // v3.1.5 S7：详情脱敏
+				const message = redactSecretText(err?.message ?? err, apiKey); // T-182
+				ctx.logger.warn(`mobile-remote: llm-providers 写入失败：${message}`);
+				return error(res, err?.status ?? 400, "provider-write-failed", failureDetail({ message })); // v3.1.5 S7：详情脱敏
 			}
 			// 审计 S5：删除凭据失败不再静默 —— 配置层已不再引用该 key，但凭据库里可能仍有残留，
 			// 用 keyRemovalError 如实告知客户端（追加字段，旧客户端忽略即可）。
@@ -365,7 +367,7 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 				if (String(err?.message ?? err).includes("no model discovery")) {
 					usedFallback = true;
 					const headers = { accept: "application/json", ...(apiKey !== "" ? { authorization: `Bearer ${apiKey}` } : {}) };
-					const resp = await fetch(`${baseURL.replace(/\/+$/, "")}/models`, { headers, signal: AbortSignal.timeout(10_000) });
+					const resp = await fetch(`${trimTrailingSlashes(baseURL)}/models`, { headers, signal: AbortSignal.timeout(10_000) });
 					if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 					const j = await resp.json();
 					discovered = (Array.isArray(j?.data) ? j.data : []).map((m) => ({
@@ -379,7 +381,7 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 			}
 			sendJson(res, 200, { ok: true, models: discovered ?? [], fallback: usedFallback });
 		} catch (err) {
-			const raw = String(err?.message ?? err);
+			const raw = redactSecretText(err?.message ?? err, apiKey); // T-182
 			// v3.1.0：探测报错可操作化——适配器的机械原文映射为中文修复建议（原始错误保留供排查）
 			const friendly =
 				/(^|\s)(401|403)\b|answered 401|answered 403|HTTP 401|HTTP 403/.test(raw)

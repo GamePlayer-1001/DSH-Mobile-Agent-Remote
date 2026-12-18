@@ -1,6 +1,7 @@
 /**
  * Reminders the user sets (T-32): the "promises and reminders coming due" material of the
- * proactive scheduler (plan §5.7). A small JSON file on this PC, `<state dir>/reminders.json`.
+ * proactive scheduler (plan §5.7), which also delivers them with proactive messages off (T-179).
+ * A small JSON file on this PC, `<state dir>/reminders.json`.
  *
  * Routes (under /m/api):
  *   GET    /reminders               list, soonest first (done ones last)

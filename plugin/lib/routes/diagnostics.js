@@ -6,7 +6,7 @@
  * handleApi goes on (see runRouteGroups in ./route-groups.js).
  */
 import { readdir } from "node:fs/promises";
-import { capabilityState, hostPeerSource, jobsNeedsSessionId, readSettingsSectionStrict, wireStreamTakesControl } from "../host-compat.js";
+import { capabilityState, hostPeerSource, jobsNeedsSessionId, readSettingsSectionStrict } from "../host-compat.js";
 import { requireGet, sendJson } from "../http-util.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
@@ -101,20 +101,11 @@ export async function handleDiagnosticsRoutes(deps, req, res, url, rest, method,
 		}
 		const peerSource = hostPeerSource(gatewaySvc, connectionSvc);
 		// 真实探测，而不是只看工厂存在：`createPeer` 存在但抛错/返回空时，网关调用同样必失败，
-		// 只探成员会把这种"假绿灯"留在面板上（正是本项要消灭的形态）。
-		// 旧代 3 参开流不需要 peer；0.2.0 由网关 operatorPeer 兜底 —— 两者都不消费本插件持有的 Peer。
+		// 只探成员会把这种"假绿灯"留在面板上（正是本项要消灭的形态）。T-51：支持的宿主（≥0.2.1-rc.2）都要 Peer。
 		const eventsPeerProbe = (() => {
 			if (!gatewaySvc) return { state: "missing" };
-			if (!wireStreamTakesControl(gatewaySvc)) return { state: "ok" };
-			if (peerSource === "operatorPeer") return { state: "ok" };
-			if (peerSource === "createPeer") {
-				// 必须真的造出来才算 ok：createPeer 抛错时网关调用同样必失败
-				const peer = gatewayPeer();
-				return peer && peer === deps.cachedOwnerPeer
-					? { state: "ok" }
-					: { state: "drift", reason: "gateway-peer-source-missing" };
-			}
-			return { state: "drift", reason: "gateway-peer-source-missing" };
+			const peer = peerSource === "createPeer" ? gatewayPeer() : undefined;
+			return peer && peer === deps.cachedOwnerPeer ? { state: "ok" } : { state: "drift", reason: "gateway-peer-source-missing" };
 		})();
 		// issue #30 评审 WARNING 3：`settings.read` **不能只看方法是否存在**。严格读取器已经能识别
 		// "get()/describe() 抛错、describe 返回非数组、已认识命名空间的描述符缺 value"，真实读取会
@@ -144,7 +135,8 @@ export async function handleDiagnosticsRoutes(deps, req, res, url, rest, method,
 			"jobs.callerShape": capabilityState(jobsSvc, (s) => typeof s.list === "function" && typeof s.kill === "function"),
 			"jobs.eventsApi": capabilityState(jobsSvc, (s) => typeof s.events?.subscribe === "function" || typeof s.onJobsChanged === "function"),
 			"settings.read": settingsReadProbe.state,
-			"gateway.wireStream": capabilityState(gatewaySvc, (s) => typeof s.openWireStream === "function"),
+			// T-51：插件只用网关的公开契约（invoke / stream / wireStream.open）
+			"gateway.wireStream": capabilityState(gatewaySvc, (s) => typeof s.invoke === "function" && typeof s.stream === "function" && typeof s.wireStream?.open === "function"),
 			"permissionPresets.apply": capabilityState(presetsSvc, (s) => Array.isArray(s.names) && typeof s.apply === "function"),
 			// 评审 WARNING 5：目录读取实际依赖的是私有 `presets`（见 /catalog 的 presetSpecs），
 			// 与上面的 names/apply 是**不同**的成员。只探 names/apply 会出现：presets 缺失 →
@@ -154,7 +146,7 @@ export async function handleDiagnosticsRoutes(deps, req, res, url, rest, method,
 			"workspaceRegistry.stateWrite": capabilityState(workspaceSvc, (s) => typeof s.enqueueOperation === "function" && typeof s.requireState === "function" && typeof s.setState === "function"),
 			// issue #34：上一项只探"开流方法在不在"。0.2.1 方法都在，但进程内调用还必须有活 Peer
 			// （网关不再兜底）——只探存在性会把「开流必失败」报成绿灯，正是 ADR 0017 要防的
-			// "服务在、成员在、语义已变"。旧代 3 参开流不需要 peer，按 ok 处理。
+			// "服务在、成员在、语义已变"。
 			"gateway.eventsPeer": eventsPeerProbe.state,
 		};
 		checks.hostCapabilities = hostCapabilities;
@@ -162,15 +154,9 @@ export async function handleDiagnosticsRoutes(deps, req, res, url, rest, method,
 		checks.hostGeneration = {
 			jobsCaller: jobsSvc ? (jobsNeedsSessionId(jobsSvc) ? "sessionId" : "agent") : "unknown",
 			settingsRead: settingsSvc ? (typeof settingsSvc.get === "function" ? "get" : typeof settingsSvc.describe === "function" ? "describe" : "unknown") : "unknown",
-			wireStreamArgs: gatewaySvc ? (wireStreamTakesControl(gatewaySvc) ? "controlArg" : "legacyArg") : "unknown",
-			// issue #34：实际走的 peer 路径（createPeer=0.2.1+ / operatorPeer=0.2.0 兜底 / legacy=旧代不需要）
-			eventsPeer: !gatewaySvc
-				? "unknown"
-				: !wireStreamTakesControl(gatewaySvc)
-					? "legacy"
-					: eventsPeerProbe.state === "ok"
-						? peerSource
-						: "none",
+			wireStreamArgs: gatewaySvc ? (typeof gatewaySvc.wireStream?.open === "function" ? "controlArg" : "legacyArg") : "unknown",
+			// issue #34：实际走的 peer 路径（createPeer=0.2.1+ / none=必失败 / unknown=无网关）
+			eventsPeer: !gatewaySvc ? "unknown" : eventsPeerProbe.state === "ok" ? peerSource : "none",
 		};
 		// 任一项非 ok 都必须给出可执行的原因，而不只是状态值
 		const degradedCaps = Object.entries(hostCapabilities).filter(([, state]) => state !== "ok");

@@ -24,7 +24,7 @@
  *     leads to the opened file outside the protected folders, which closes the check-then-open race
  *     through a swapped symlink (A-08).
  */
-import { lstatSync, readdirSync, realpathSync, statSync, unlinkSync } from "node:fs";
+import { lstatSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { mobileRemoteStateDir } from "./auto-config.js";
@@ -276,13 +276,27 @@ export function removeCreatedEntry(target, st, roots = protectedRoots()) {
 			if (entry.isDirectory() && depth < 32 && !SKIP_DIRS.has(entry.name)) stack.push([join(dir, entry.name), depth + 1]);
 		}
 	}
+	// A folder on the way may be a symlink an attacker flips between the check and the removal: the path that
+	// held our inode a moment ago can lead to a DSH-home file of the same name. So look only through the folder's
+	// real path, move the entry aside by rename, and remove what moved only if it is our inode; else put it back.
+	let tag = 0;
 	for (const dir of dirs) {
-		const candidate = join(dir, name);
+		let realDir;
 		try {
-			if (idOf(lstatSync(candidate)) === id) {
-				unlinkSync(candidate);
+			realDir = realpathSync(dir);
+		} catch {
+			continue;
+		}
+		const candidate = join(realDir, name);
+		try {
+			if (idOf(lstatSync(candidate)) !== id) continue;
+			const aside = join(realDir, `.${name}.dsh-refused-${process.pid}-${Date.now()}-${tag++}`);
+			renameSync(candidate, aside);
+			if (idOf(lstatSync(aside)) === id) {
+				unlinkSync(aside);
 				return true;
 			}
+			renameSync(aside, candidate); // not ours (the folder changed under us): put it back untouched
 		} catch {
 			/* not here */
 		}

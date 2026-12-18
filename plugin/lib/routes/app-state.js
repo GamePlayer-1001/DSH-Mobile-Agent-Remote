@@ -134,8 +134,8 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 		const wasAway = (awayMs === null || awayMs >= idleMs) && t - deps.lastTypedAt >= idleMs;
 		if (wasAway) {
 			deps.returned = { at: t, since: Math.max(deps.lastTypedAt, awayMs === null ? 0 : t - awayMs, deps.newsCursor) };
-			if (config.proactive?.enabled) setImmediate(() => void proactive.tick());
-		} else if (wasBackground && config.proactive?.enabled) {
+			setImmediate(() => void proactive.tick());
+		} else if (wasBackground) {
 			setImmediate(() => void proactive.tick()); // anything held while it was in the background
 		}
 		noteUserActivity(); // opening the app is a reaction (silence decay)
