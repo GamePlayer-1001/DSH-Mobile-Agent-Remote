@@ -14,9 +14,13 @@ import { sendError, sendJson } from "./http-util.js";
 export const UPLOAD_LIMITS = Object.freeze({ fileBytes: Number.MAX_SAFE_INTEGER, chunkBytes: 256 * 1024, activePerOwner: 4, activeTotal: 32, stagedBytes: 4 * 1024 * 1024 * 1024, receipts: 256, ttlMs: 24 * 60 * 60 * 1000, diskReserveBytes: 64 * 1024 * 1024 });
 const ID = /^[a-f0-9]{32}$/;
 const HASH = /^[a-f0-9]{64}$/;
+const validName = (name) => typeof name === "string" && name.length > 0 && name.length <= 255 &&
+  name === name.trim() && name !== "." && name !== ".." && !/[\\/:*?"<>|\0]/.test(name);
 /** Commit failures that no retry of the same task can get past: choosing the file again starts a new one. */
 const PERMANENT = new Set(["upload-checkpoint-lost", "upload-target-changed", "upload-workspace-changed", "upload-checksum", "upload-target-readonly", "path-protected", "link-not-allowed", "not-a-file"]);
 const DORMANT_CWD_MS = 60_000;
+/** File-system refusals: the computer will not let this process write there. */
+const WRITE_DENIED = new Set(["EPERM", "EACCES", "EROFS"]);
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
 /** A full disk (or quota) is said as such; the phone stops retrying and tells the user. */
 const diskFull = (e) => { if (e?.code === "ENOSPC" || e?.code === "EDQUOT") fail(507, "upload-disk-full"); throw e; };
@@ -124,9 +128,14 @@ export class ResumableUploads {
             !Number.isSafeInteger(task.offset) || task.offset < 0 || task.offset > task.size ||
             !Number.isSafeInteger(task.expiresAt) || task.expiresAt < 0 ||
             typeof task.sha256 !== "string" || !HASH.test(task.sha256) ||
-            typeof task.sessionId !== "string" || typeof task.name !== "string" ||
+            typeof task.sessionId !== "string" || !validName(task.name) ||
             (task.folder !== undefined && typeof task.folder !== "string") ||
-            typeof task.dir !== "string" || typeof task.target !== "string") fail(503, "upload-state-invalid");
+            typeof task.dir !== "string" || !isAbsolute(task.dir) || task.target !== join(task.dir, task.name)) fail(503, "upload-state-invalid");
+        if (task.publishTemp !== undefined) {
+          const prefix = join(task.dir, `.dsh-upload-${id}-`);
+          if (typeof task.publishTemp !== "string" || !task.publishTemp.startsWith(prefix) ||
+              !/^[a-f0-9]{16}\.tmp$/.test(task.publishTemp.slice(prefix.length)) || task.publishTemp === task.target) fail(503, "upload-state-invalid");
+        }
         return task;
       } finally { closeSync(fd); }
     } catch (e) { if (e.code === "ENOENT") fail(404, "upload-not-found"); throw e; }
@@ -262,7 +271,7 @@ export class ResumableUploads {
     if (folder !== undefined) {
       if (typeof folder !== "string" || !folder || folder.length > 4096 || folder.includes("\0") || !isAbsolute(folder)) fail(400, "bad-folder");
     } else if (typeof sessionId !== "string" || !sessionId || sessionId.length > 256) fail(400, "bad-session-id");
-    if (typeof name !== "string" || !name.trim() || name !== name.trim() || name === "." || name === ".." || /[\\/:*?"<>|\0]/.test(name) || name.length > 255) fail(400, "invalid-name");
+    if (!validName(name)) fail(400, "invalid-name");
     const requested = folder ?? await this.workspace(sessionId);
     if (typeof requested !== "string" || !requested) fail(404, "workspace-not-found");
     const dir = realPathOf(requested);
@@ -280,6 +289,7 @@ export class ResumableUploads {
     return { ok: true, id: task.id, state: task.state, offset: task.offset, size: task.size, sha256: task.sha256, chunkBytes: this.limits.chunkBytes, expiresAt: task.expiresAt, ...(task.result ? { result: task.result } : {}) };
   }
   async create(body, owner, quotaOwner = owner) {
+    if (!body || typeof body !== "object" || Array.isArray(body)) fail(400, "bad-upload-metadata");
     const { id, name, size, sha256 } = body;
     const folder = body.folder ?? undefined, sessionId = folder === undefined ? body.sessionId : "";
     if (typeof id !== "string" || !ID.test(id) || typeof sha256 !== "string" || !HASH.test(sha256) || !Number.isSafeInteger(size) || size < 0 || size > this.limits.fileBytes) fail(400, "bad-upload-metadata");
@@ -348,13 +358,29 @@ export class ResumableUploads {
     return task;
   }
   async recover(task) {
+    if (task.state === "uploading") {
+      let st = lstatSync(this.filename(task.id, "part"), { throwIfNoEntry: false });
+      // A same-disk commit can stop after moving the part but before saving "committing".
+      if (!st && task.publishTemp && this.sameDisk(task.dir)) {
+        const staged = lstatSync(task.publishTemp, { throwIfNoEntry: false });
+        if (sameFile(staged, task.publishedIdentity)) st = staged;
+      }
+      if (st?.isFile() && st.size >= task.offset) return task;
+      if (task.failed !== "upload-checkpoint-lost") {
+        task.failed = "upload-checkpoint-lost";
+        this.save(task);
+      }
+      fail(409, "upload-checkpoint-lost");
+    }
     if (task.state !== "committing") return task;
     await this.checkTarget(task);
     let fd;
     try {
       fd = openSync(task.target, F.O_RDONLY | (F.O_NOFOLLOW ?? 0) | (F.O_NONBLOCK ?? 0));
       const st = fstatSync(fd);
-      if (sameFile(st, task.publishedIdentity) && st.isFile() && st.size === task.size && isStillAt(task.target, st) && await fileSha256(fd, { path: task.target, ...identity(st) }, UNLIMITED) === task.sha256) return this.complete(task);
+      if (sameFile(st, task.publishedIdentity) && st.isFile() && st.size === task.size && isStillAt(task.target, st) &&
+          await fileSha256(fd, { path: task.target, ...identity(st) }, UNLIMITED) === task.sha256 &&
+          sameVersion(st, lstatSync(task.target)) && isStillAt(task.target, st)) return this.complete(task);
     } catch (e) { if (e.code !== "ENOENT") throw e; }
     finally { if (fd !== undefined) closeSync(fd); }
     // Publication has not occurred; a retry may finish it, after the same target checks.
@@ -440,13 +466,14 @@ export class ResumableUploads {
     // The staging copy vanished and the target is not it: what happened is unknown, so nothing is published again.
     try { st = lstatSync(task.publishTemp); } catch (e) { if (e.code === "ENOENT") fail(409, "upload-target-changed"); throw e; }
     if (!sameFile(st, task.publishedIdentity) || !isStillAt(task.publishTemp, st)) fail(409, "upload-workspace-changed");
-    const verified = openSync(task.publishTemp, F.O_RDONLY | (F.O_NOFOLLOW ?? 0));
+    const verified = openSync(task.publishTemp, F.O_RDONLY | (F.O_NOFOLLOW ?? 0) | (F.O_NONBLOCK ?? 0));
     try {
       const current = fstatSync(verified);
-      if (!sameFile(current, st) || current.size !== task.size || await fileSha256(verified, { path: task.publishTemp, ...identity(current) }, UNLIMITED) !== task.sha256) fail(422, "upload-checksum");
+      if (!current.isFile() || !sameVersion(current, st) || current.size !== task.size || await fileSha256(verified, { path: task.publishTemp, ...identity(current) }, UNLIMITED) !== task.sha256) fail(422, "upload-checksum");
     } finally { closeSync(verified); }
     await this.checkTarget(task);
     if (!sameVersion(task.originalTarget, targetVersion(task.target))) fail(409, "upload-target-changed");
+    if (!sameVersion(st, lstatSync(task.publishTemp)) || !isStillAt(task.publishTemp, st)) fail(409, "upload-workspace-changed");
     renameSync(task.publishTemp, task.target); // Same-directory atomic publication: no partial final file.
     this.afterPublish?.();
     return this.view(await this.complete(task));
@@ -556,7 +583,12 @@ export async function handleResumableUpload(deps, req, res, url, rest, method) {
     }
     if (!res.destroyed && !res.writableEnded) sendJson(res, 200, result);
   } catch (e) {
-    if (!res.destroyed && !res.writableEnded) sendError(res, e.status ?? 503, e.code && e.status ? e.code : "upload-storage-unavailable");
+    // An error of our own carries its status and code. Anything else is the file system's: it is logged with its
+    // real code (the phone only ever saw "cannot save, check disk space", whatever it was), and a refused write
+    // (Windows folder protection, a read-only or foreign folder) is said as such: no retry gets past it.
+    const denied = !e.status && WRITE_DENIED.has(e.code);
+    if (!e.status) deps.ctx?.logger?.warn?.(`mobile-remote: /files/uploads ${method} failed: ${e?.code ?? ""} ${e?.syscall ?? ""} ${e?.message ?? e}`);
+    if (!res.destroyed && !res.writableEnded) sendError(res, e.status ?? (denied ? 403 : 503), e.code && e.status ? e.code : denied ? "upload-write-denied" : "upload-storage-unavailable");
   }
   return true;
 }

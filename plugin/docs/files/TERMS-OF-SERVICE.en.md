@@ -1,6 +1,6 @@
 # DSH Mobile - DeepSeek Harness Terms of Service
 
-> Effective date: 2026-11-02 · Last updated: 2026-12-01
+> Effective date: 2026-11-02 · Last updated: 2026-12-23
 > Publisher: Digital Bang Intelligence LLC., 30 N Gould St Ste R, Sheridan, WY 82801, USA · support@claud.ing
 
 ## 1. Agreement
@@ -20,7 +20,7 @@ We offer two ways to connect:
 
 ## 3. Accounts
 
-A cloud account is optional and is needed only for the subscription (the Public network relay, importing your own persona cards and AI voice calibration). You can create one with Google or Apple one-tap sign-in; we have no password system of our own.
+A cloud account is optional and is needed only for the subscription (the Public network relay). You can create one with Google or Apple one-tap sign-in; we have no password system of our own.
 
 You are responsible for activity under your account and should keep your device and store account secure. If you believe someone else is using your account, contact us. We may suspend or terminate accounts used for abuse, fraud or a breach of these terms.
 
@@ -38,9 +38,9 @@ The project's source code, and the open-source components the app uses, are lice
 - **Refunds.** Refunds are handled by Apple or Google under their policies. We do not process payments directly and cannot issue a refund outside the store.
 - **Restoring purchases.** You can restore a purchase in the app using the same store account.
 - **Deleting your account does not cancel a subscription.** Delete the subscription on the store first, or the store may keep charging you.
-- **What a subscription includes.** An active subscription unlocks the Public network relay, importing your own persona cards (custom persona import) and AI voice calibration (next item). The three built-in persona cards (Workaholic, Life Assistant, Gaming Enthusiast) are free for everyone.
-- **AI voice calibration and its monthly cap.** AI voice calibration sends the text of a voice-input draft to our server to correct recognition errors. It requires an active paid subscription (the relay trial does not include it) and is available only once we turn the service on. Each account can use it at most 300 times per calendar month (UTC); the count starts again on the 1st of the next month, and unused uses do not carry over and have no cash value. There is also a limit of 60 per day (UTC) and a per-minute limit. We may change the cap or pause the feature to control cost or prevent abuse, and will update these terms if we lower the cap. Corrections can be wrong; check the text before you send it.
-- **Free features.** Direct local-network connections, voice input on the phone, approvals and replies from notifications and watches, and the three built-in persona cards do not depend on subscription status; using them through the Public network relay still needs a subscription.
+- **What a subscription includes.** An active subscription unlocks the Public network relay (including connections through our TURN server). The three built-in persona cards (Workaholic, Life Assistant, Gaming Enthusiast), importing your own persona cards and the home-screen widgets are free for everyone. If you subscribed before these became free, your subscription keeps the relay and nothing is taken away.
+- **AI voice calibration uses your own provider.** AI voice calibration is available only once you pick a third-party AI service (OpenAI protocol) for it under Settings → AI source; the phone then sends the text of a voice-input draft straight to that service to correct recognition errors. It is not part of the subscription and needs no account with us; it does not pass through our servers, and we set no monthly or daily cap and count nothing. That service's own terms, prices and limits apply, and you are responsible for your account with it. Corrections can be wrong; check the text before you send it.
+- **Free features.** Direct local-network connections, voice input on the phone, approvals and replies from notifications and watches, home-screen widgets, the three built-in persona cards and importing your own persona cards do not depend on subscription status; using them through the Public network relay still needs a subscription.
 
 ## 6. Public network relay rules
 
@@ -69,7 +69,7 @@ We may rate-limit, suspend or terminate relay access to protect the service, com
 
 ## 8. Privacy
 
-The session connection of a direct local-network setup does not pass through our servers. After cloud sign-in we process account identifiers, subscription records, relay connection metadata and the number of AI voice calibrations; the relay forwards ciphertext only; push notifications pass through our server only in encrypted form; iPhone Live Activity updates and AI voice calibration text are not end-to-end encrypted on the way through our server, and we do not store them. The details are in the [Privacy Policy](/en/privacy/).
+The session connection of a direct local-network setup does not pass through our servers. After cloud sign-in we process account identifiers, subscription records and relay connection metadata; the relay forwards ciphertext only; push notifications pass through our server only in encrypted form; iPhone Live Activity updates are not end-to-end encrypted on the way through our server, and we do not store them. Features that use an AI or speech service you picked, AI voice calibration included, send their content from your phone straight to that service, not through our servers. The details are in the [Privacy Policy](/en/privacy/).
 
 ## 9. Intellectual property
 

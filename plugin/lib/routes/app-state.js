@@ -6,17 +6,20 @@
  * handleApi goes on (see runRouteGroups in ./route-groups.js).
  */
 import { FILE_RANGE_CAPABILITIES } from "../api-helpers.js";
+import { HOST_LIMITS, bootstrapTables } from "../bootstrap-tables.js";
+import { hostDshVersion } from "../host-version.js";
 import { readBody, requireGet, requirePost, sendError, sendJson } from "../http-util.js";
 import { protocolInfo } from "../protocol.js";
 import { EVENT_TIMELINE_CAPABILITIES } from "../timeline.js";
 import { turnOutlineCapabilityOf } from "../turn-outline.js";
 import { NOT_HANDLED } from "./route-groups.js";
+import { activeTunnelUrls } from "../relay/own-tunnel.js";
 
 export async function handleAppStateRoutes(deps, req, res, url, rest, method, miss) {
 	const {
 		agentSessionId, assistantPrefs, authEnabled, basePath, config, ctx, error, handleMemory, handlePersona,
 		handleReminders, ipv4Addresses, keepAwake, lanNoiseUrls, lanPort, liveActivity, noteUserActivity, optionalFeatures, phoneActions, phonePush, screenControl, pluginVersion,
-		privateFirst, proactive, proactiveIdleMs, readJson, sessionTitleOf, shortSessionId, isComputerDevice,
+		privateFirst, proactive, proactiveIdleMs, readJson, sessionTitleOf, shortSessionId, untitledSessionTitle = (id) => shortSessionId(id), isComputerDevice,
 	} = deps;
 	if (rest === "/bootstrap") {
 		if (requireGet(method, res)) return;
@@ -36,20 +39,23 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 					sessionId: sid,
 					status: agent.status,
 					hasPending: agent.inbox?.hasPending ?? false,
-					title: sessionTitleOf(s) ?? shortSessionId(sid),
+					title: sessionTitleOf(s) ?? untitledSessionTitle(sid, s), // T-386
 				};
 			})
 			: [];
+		if (!computer) agentList.push(...(deps.agentHub?.runningRows?.(req) ?? [])); // T-402: the Hub's running turns too
 		const sessionList = sessions
-			? sessions.list().map((session) => ({ id: session.id, createdAt: session.header.createdAt, cwd: session.header.cwd, title: sessionTitleOf(session) ?? shortSessionId(session.id) }))
+			? sessions.list().map((session) => ({ id: session.id, createdAt: session.header.createdAt, cwd: session.header.cwd, title: sessionTitleOf(session) ?? untitledSessionTitle(session.id, session) }))
 			: [];
 		// v2.9.0：LAN 桥**实际监听成功**时首选地址 = 桥地址（手机可达），回环地址仅本机自连兜底；
 		// 绑定失败（EADDRINUSE/端口非法）→ 回退 webserver 地址，扫码不指向死端口
 		const urls = deps.lanBridgeListening
 			? [...privateFirst(ipv4Addresses()).map((ip) => `http://${ip}:${lanPort}`), `http://127.0.0.1:${ctx.webServer.port}`]
 			: [...privateFirst(ipv4Addresses()), "127.0.0.1"].map((ip) => `http://${ip}:${ctx.webServer.port}`);
+		const dsh = hostDshVersion(ctx); // T-322
 		sendJson(res, 200, {
 			ok: true,
+			...(dsh ? { host: { dsh } } : {}),
 			auth: { enabled: authEnabled },
 			server: { port: ctx.webServer.port, urls, path: basePath },
 			plugin: { name: "dsh-mobile-remote", version: pluginVersion() },
@@ -64,7 +70,8 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 				fileRange: FILE_RANGE_CAPABILITIES,
 				// T-25：局域网加密通道。有这一项 = 手机可以在这些地址上走 Noise，不再在局域网上发口令。
 				// （T-61 的特性列表里对应 "lan-noise"。）
-				...(lanNoiseUrls().length > 0 ? { lanNoise: { version: 1, urls: lanNoiseUrls() } } : {}),
+				// T-412: a tunnel of the user's own rides along after the LAN addresses (apps before T-412 drop it: not ws://)
+				...(lanNoiseUrls().length + activeTunnelUrls().length > 0 ? { lanNoise: { version: 1, urls: [...lanNoiseUrls(), ...activeTunnelUrls()] } } : {}),
 				// T-106: is the computer held awake for a running task, and did the system refuse.
 				keepAwake: keepAwake.status(),
 				// v3.2.4（issue #55）：手机端待办等待上限（仅供显示剩余时间，结算仍以服务端为准）。
@@ -73,7 +80,11 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 					onlineMs: Math.max(0, Number(config.pendingTimeoutMs ?? 120_000) || 0),
 					offlineMs: Math.max(0, Number(config.offlineHoldMs ?? 300_000) || 0),
 				},
+				// T-299 step 3: the size limits this plugin enforces (lib/bootstrap-tables.js).
+				limits: HOST_LIMITS,
 			},
+			// T-299 step 3: agent modes and risk-reason words (feature `bootstrap-tables`).
+			...bootstrapTables(),
 			// Drawer v2: what the Agent Hub runs with (not the saved-but-not-restarted choice). Absent on
 			// older plugins, so the app can tell "Hub off" from "plugin too old". Old apps ignore it.
 			agentHub: { enabled: deps.agentHub?.enabled === true, roundtable: deps.agentHub?.discussionEnabled === true },
@@ -104,8 +115,11 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 	if (rest === "/phone-action-result" && await phoneActions.handle(req, res, method)) return; // T-41
 	if (rest === "/screen-action-result" && screenControl && await screenControl.handle(req, res, method)) return; // T-99
 	if (rest === "/live-activity/token" && await liveActivity.handle(req, res, method)) return; // T-36: Live Activity push token
-	if (rest === "/push/register" && await phonePush.handle(req, res, method)) return; // T-42: push token + end-to-end key
-	// Persona cards (T-31): list, import (the app gates import on its entitlement), delete.
+	if (rest === "/push/register") {
+		const stillPhone = (id) => deps.relay?.devices?.kindOf(id) === "phone";
+		if (await phonePush.handle(req, res, method, stillPhone)) return;
+	}
+	// Persona cards (T-31): list, import (free since T-398, no entitlement anywhere), delete.
 	if (rest === "/persona" || rest.startsWith("/persona/")) {
 		if (await handlePersona(req, res, rest, method)) return;
 	}
@@ -153,6 +167,12 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 		await handleMemory(req, res, url, rest, method);
 		return;
 	}
+	// T-357 (D127): the camp's companions: her own persona and memory, in her session only (lib/memory/companion-routes.js).
+	if (rest === "/companions" || rest.startsWith("/companions/")) {
+		if (isComputerDevice(req)) return error(res, 403, "device-not-allowed", "only a paired phone may do this");
+		await deps.handleCompanions(req, res, url, rest, method);
+		return;
+	}
 
 	// 助手偏好（v3.3.0，T9）：读取 / 切换模式与人格。
 	//
@@ -187,6 +207,16 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 					breakReminder: body.breakReminder,
 					// T-31: the persona card the user picked; "none"/null = no card; absent = unchanged.
 					personaCard: body.personaCard,
+					// T-277: agents with "ask only about the risky ones" on; absent = unchanged, [] = none.
+					quietApprovalAgents: body.quietApprovalAgents,
+					// T-342: the card-format note in sessions started from the phone; absent = unchanged.
+					cardNote: body.cardNote,
+					// T-314: minutes before a waiting approval or question rings again (0 = off); absent = unchanged.
+					ringAgainMinutes: body.ringAgainMinutes,
+					// T-315: pushes from scripts and agents through the local address; absent = unchanged.
+					phoneNotify: body.phoneNotify,
+					// T-374: continue a turn stopped by the usage limit once it resets (off by default); absent = unchanged.
+					resumeAfterLimit: body.resumeAfterLimit,
 				});
 				if (changed) noteUserActivity(); // A-20: an automatic re-sync is not someone working
 				sendJson(res, 200, { ok: true, ...next });

@@ -8,6 +8,7 @@
 import { validateQuestionAnswers } from "../api-helpers.js";
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { NOT_HANDLED } from "./route-groups.js";
+import { answerList, listDeltaOf } from "../list-delta.js"; // T-225
 
 export async function handleNotificationsRoutes(deps, req, res, url, rest, method, miss) {
 	const {
@@ -20,7 +21,9 @@ export async function handleNotificationsRoutes(deps, req, res, url, rest, metho
 		const items = [...notifStore.values()]
 			.sort((a, b) => b.time - a.time)
 			.map((n) => ({ ...n, unread: !readIds.has(n.id) }));
-		sendJson(res, 200, { ok: true, unread: items.filter((n) => n.unread).length, items: items.slice(0, NOTIF_MAX) });
+		// T-225: `since` = only the notifications added, changed (read, retitled) or removed after the phone's version.
+		const out = answerList(listDeltaOf(deps, "notifications"), items.slice(0, NOTIF_MAX), { since: url.searchParams.get("since"), keyOf: (n) => n.time });
+		sendJson(res, 200, { ok: true, unread: items.filter((n) => n.unread).length, items: out.items, list: out.list, ...(out.delta ? { delta: true, removed: out.removed } : {}) });
 		return;
 	}
 

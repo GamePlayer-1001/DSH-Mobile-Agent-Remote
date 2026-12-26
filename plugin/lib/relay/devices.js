@@ -16,6 +16,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { b64u, equalBytes, hex, randomBytesU8, sha256 } from "./crypto.js";
+import { IntroGate } from "../peer/introduce.js";
 
 export const OTP_TTL_MS = 5 * 60_000;
 export const MAX_PENDING_OTPS = 5;
@@ -41,6 +42,8 @@ export class DeviceStore {
 		this.lastPersist = 0;
 		this.log = log;
 		this.#load();
+		/** T-371: phones another computer of the owner's introduced; they still wait for this screen (lib/peer/introduce.js). */
+		this.intro = new IntroGate({ dir, devices: this, now, log });
 	}
 
 	#load() {
@@ -131,6 +134,7 @@ export class DeviceStore {
 		if (i < 0) return false;
 		const [gone] = this.devices.splice(i, 1);
 		this.#save(); // a failed write still revokes now: the listeners below kick its connections
+		this.intro?.forgetDevice(gone.id); // T-371: its group record goes with it
 		for (const fn of this.revokeListeners) fn(gone.id);
 		return true;
 	}
@@ -150,6 +154,10 @@ export class DeviceStore {
 		const expiresAt = this.now() + this.otpTtlMs;
 		this.otps.set(hex(sha256(otp)), { expiresAt, name: name ? cleanName(name) : undefined, relay: relay !== false, kind: kind === "computer" ? "computer" : "phone" });
 		return { otp, expiresAt };
+	}
+	/** Void one pairing code by its plaintext (only that code; see `cancelPairings` for all). */
+	discardPairing(otp) {
+		return typeof otp === "string" && this.otps.delete(hex(sha256(otp)));
 	}
 	#sweep() {
 		const t = this.now();
@@ -177,11 +185,13 @@ export class DeviceStore {
 	/**
 	 * 握手成功之后、放行之前的最后一道关：这把公钥是不是我们认的？
 	 * `info.viaRelay`: the connection came in through the relay (not the LAN bridge); a LAN-only device is refused there.
-	 * @returns {{ device, newlyPaired:boolean } | { refused:"full" } | null} null = 拒绝（不要回应、直接踢掉）；
+	 * `ctx.self` (T-371): this computer's identity, from the connector (never from the phone), for an introduced phone.
+	 * @returns {{ device, newlyPaired:boolean } | { refused:"full" } | { refused:"pending" } | null} null = 拒绝（不要回应、直接踢掉）；
+	 *   `{ refused: "pending" }` = introduced by a paired computer, waiting for the owner on this screen (T-371);
 	 *   `{ refused: "full" }` = 配对码有效但设备名单满了：码**不作废**（撤销一台旧手机后同一个码还能用），
 	 *   连接器据此用单独的关闭原因告诉手机「已配对设备已满」，而不是让它以为码过期了。
 	 */
-	authorize(pub, info = {}) {
+	authorize(pub, info = {}, ctx = {}) {
 		const known = this.find(pub);
 		if (known) {
 			// A LAN-only phone that scans the remote-access QR with the same key: it is a relay
@@ -206,6 +216,7 @@ export class DeviceStore {
 			return { device: known, newlyPaired: false };
 		}
 		const otp = typeof info.otp === "string" ? info.otp : "";
+		if (otp === "" && typeof info.intro === "string") return this.#introduced(pub, info, ctx);
 		if (otp === "" || otp.length > 64) return null;
 		this.#sweep();
 		const key = hex(sha256(otp));
@@ -230,6 +241,20 @@ export class DeviceStore {
 			return { refused: "storage" };
 		}
 		this.otps.delete(key); // 一次性：配对成功即作废
+		return { device, newlyPaired: true };
+	}
+	/** T-371: no code, a token from another computer of the owner's; only the owner's answer on this screen pairs it. */
+	#introduced(pub, info, ctx) {
+		const r = this.intro.admit(pub, info, ctx.self);
+		if (!r || r.refused) return r;
+		if (this.devices.length >= this.maxDevices) return { refused: "full" };
+		const device = { id: fingerprint(pub), name: cleanName(info.name ?? r.name), pub: pub.slice(), createdAt: this.now(), lastSeen: this.now(), relay: true, kind: "phone" };
+		this.devices.push(device);
+		if (!this.#save()) {
+			this.devices.pop();
+			return { refused: "storage" };
+		}
+		this.intro.paired(device.id, r);
 		return { device, newlyPaired: true };
 	}
 }

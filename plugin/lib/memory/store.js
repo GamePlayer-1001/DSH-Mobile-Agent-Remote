@@ -20,10 +20,11 @@
  * 检索：没有 embedding 接口（DeepSeek 侧不提供），所以先用 BM25 关键词检索。
  * 语义检索等有了 embedding 再加一层，接口不变（`search()` 的返回形状)。
  */
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
+import { SCOPE_CHECK, allowCompanionScopes, isCompanionScope } from "./companion-scope.js";
 import {
   DEFAULT_DIFFICULTY,
   DEFAULT_STABILITY_DAYS,
@@ -35,6 +36,21 @@ import {
   partitionInjectable,
   retentionOfRow,
 } from "./decay.js";
+import { createPurges, defaultPurgeFs, PURGE_ALL, hasMarkers, purgeIds, purgeTerms, purgesOfDamaged, readWithoutDeleted } from "./purge.js";
+import {
+  RECOVERY_NOTE,
+  corruptCopiesIn,
+  createArchiveWriter,
+  defaultArchiveFs,
+  isCorruptionError,
+  quarantineMemoryDb,
+  readArchive,
+  rebuildFromArchive,
+  rebuildMutes,
+  rowsFromArchive,
+  sameTerm,
+  withCorruptionRecovery,
+} from "./recover.js";
 
 /**
  * 取 `node:sqlite` 的 DatabaseSync。不在模块顶层 import：静态导入在 Node 没有 sqlite 时会让整个插件
@@ -77,7 +93,7 @@ export const MAX_MUTES = 200;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS memory (
   id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  scope        TEXT NOT NULL CHECK (scope IN ('work','life','shared')),
+  scope        TEXT NOT NULL ${SCOPE_CHECK},
   text         TEXT NOT NULL,
   source       TEXT NOT NULL DEFAULT 'conversation',
   session_id   TEXT,
@@ -120,6 +136,9 @@ const MIGRATIONS = [
   { column: "evidence_at", ddl: "ALTER TABLE memory ADD COLUMN evidence_at INTEGER" },
   // 1 = the user stands behind it (added by hand, edited or confirmed): it does not fade.
   { column: "confirmed", ddl: "ALTER TABLE memory ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0" },
+  // T-344: a counter that only goes up, bumped on every write. Lists and the archive order by it (and by id), never by
+  // wall time: a clock set back must not reorder what the user said.
+  { column: "seq", ddl: "ALTER TABLE memory ADD COLUMN seq INTEGER" },
 ];
 
 /** Case-insensitive "does this text mention one of the muted terms". */
@@ -172,8 +191,12 @@ export function normalizeScope(scope) {
   return SCOPES.includes(scope) ? scope : null;
 }
 
-/** 查询允许看到的 scope 集合。生活模式看不到 work，这是隐私边界不是偏好。 */
+/**
+ * 查询允许看到的 scope 集合。生活模式看不到 work，这是隐私边界不是偏好。
+ * T-357: a list names the scopes itself (a companion's session, at most three); no mode includes a companion's.
+ */
 export function scopesVisibleTo(mode) {
+  if (Array.isArray(mode)) return mode;
   return mode === "life" ? ["life", "shared"] : ["work", "shared"];
 }
 
@@ -252,6 +275,10 @@ export function memoryFilesIn(dir) {
     join(dir, "memory.db-shm"),
     join(dir, "memory-archive.jsonl"),
     join(dir, "memory-archive.jsonl.tmp"),
+    // T-344: damaged databases moved aside (kept for a human, but they hold the user's words: delete all removes them)
+    ...corruptCopiesIn(dir),
+    join(dir, RECOVERY_NOTE),
+    join(dir, `${RECOVERY_NOTE}.tmp`),
   ];
 }
 
@@ -288,30 +315,6 @@ export function wipeMemoryFiles(dir) {
 }
 
 /**
- * 把全量存档里属于 `ids` 的行全部剔除（原子重写：先写 .tmp 再 rename）。
- * 解析不了的行也一并丢掉：它可能是半行写入，无法确认里面没有被删的原文。
- */
-function purgeArchive(archiveFile, ids) {
-  if (!existsSync(archiveFile)) return;
-  const drop = new Set(ids.map(Number));
-  const kept = [];
-  for (const line of readFileSync(archiveFile, "utf8").split("\n")) {
-    if (line.trim() === "") continue;
-    let entry;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue;
-    }
-    if (entry && drop.has(Number(entry.id))) continue;
-    kept.push(line);
-  }
-  const tmp = `${archiveFile}.tmp`;
-  writeFileSync(tmp, kept.length > 0 ? `${kept.join("\n")}\n` : "", { mode: 0o600 });
-  renameWithRetry(tmp, archiveFile);
-}
-
-/**
  * Windows: renaming over a file that antivirus or an indexer has open fails with EPERM/EBUSY/EACCES for a moment (T-83).
  * Try again a few times (about 0.5 s in all) before giving up; other errors and other platforms throw at once.
  */
@@ -339,16 +342,57 @@ function sleepSync(ms) {
  * @param {string} [opts.dir] 状态目录（默认 `DSH_HOME/mobile-remote`，由调用方传入）
  * @param {() => number} [opts.now] 时间源（测试注入）
  */
-export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000, walRetries = 60 } = {}) {
-  if (!dir) throw new Error("openMemoryStore: dir is required");
-  const DatabaseSync = loadDatabaseSync(); // 先确认有 sqlite，再动磁盘
+export function openMemoryStore(opts = {}) {
+  if (!opts.dir) throw new Error("openMemoryStore: dir is required");
+  loadDatabaseSync(); // 先确认有 sqlite，再动磁盘
+  const now = opts.now ?? (() => Date.now());
+  const live = { purges: null }; // T-356: deletions that still have to leave the archive outlive a damaged database
+  return withCorruptionRecovery((movedTo) => openRawMemoryStore(opts, movedTo, live), opts.dir, { now });
+}
+
+/**
+ * T-344: open the database and run SQLite's integrity check. A damaged file throws an error that
+ * `isCorruptionError` recognises (the connection is closed first, so the file can be moved).
+ */
+function openChecked(DatabaseSync, file) {
+  let db;
+  try {
+    db = new DatabaseSync(file);
+    db.exec("PRAGMA journal_mode = WAL;");
+    const rows = db.prepare("PRAGMA integrity_check").all();
+    const verdict = rows.map((r) => Object.values(r)[0]).join("; ");
+    if (verdict !== "ok") throw Object.assign(new Error(`memory.db failed its integrity check: ${verdict.slice(0, 200)}`), { memoryCorrupt: true });
+    return db;
+  } catch (err) {
+    try {
+      db?.close();
+    } catch {
+      /* damaged */
+    }
+    throw err;
+  }
+}
+
+/** `quarantined`: where the caller just moved a damaged database (a read error after open); rebuild from the archive. */
+function openRawMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000, walRetries = 60, archiveFs } = {}, quarantined = null, live = {}) {
+  const DatabaseSync = loadDatabaseSync();
   const file = join(dir, "memory.db");
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   // 上次推进衰减时的错误（null = 正常）。不抛出（不能拖垮对话），但要看得到——
   // 「注入成功、衰减没动」这种半对状态正是没有这个字段时查不出来的。
   let recallError = null;
-  const db = new DatabaseSync(file);
-  db.exec("PRAGMA journal_mode = WAL;");
+  // T-344: a damaged database is moved aside (never deleted) and the memories come back from the archive.
+  // A database that is simply gone is not rebuilt: the user (or a test) may have removed it on purpose.
+  let movedTo = quarantined;
+  const hadDb = existsSync(file);
+  let db;
+  try {
+    db = openChecked(DatabaseSync, file);
+  } catch (err) {
+    if (!isCorruptionError(err)) throw err;
+    movedTo = quarantineMemoryDb(dir, { stamp: now() });
+    db = openChecked(DatabaseSync, file);
+  }
   // T-63：删除与覆盖时把释放的内容清零，否则「删掉的原文」还躺在空闲页里。
   db.exec("PRAGMA secure_delete = ON;");
   db.exec(SCHEMA);
@@ -365,6 +409,8 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
   // T-50: rows from before evidence tracking start from their last edit; the ones the user typed are confirmed.
   db.exec(`UPDATE memory SET evidence_at = updated_at WHERE evidence_at IS NULL`);
   if (!existing.has("confirmed")) db.exec(`UPDATE memory SET confirmed = 1 WHERE source = 'manual'`);
+  // T-344: rows from before `seq` keep their insertion order.
+  db.exec(`UPDATE memory SET seq = id WHERE seq IS NULL`);
 
   /**
    * 全量卡（P1-12）：append-only JSONL，永不遗忘、**不注入提示词**。
@@ -374,6 +420,54 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
    * 会让"删掉这条记忆"与"永久存档"两件事互相矛盾。
    */
   const archiveFile = join(dir, "memory-archive.jsonl");
+  const fs = { ...defaultArchiveFs, ...defaultPurgeFs, ...archiveFs };
+  // T-356: deletions whose text is still in the archive (a full disk refused the rewrite), see purge.js.
+  const purges = createPurges({
+    db, archiveFile, fs, rename: renameWithRetry, now,
+    carried: movedTo ? [...(live.purges?.pending() ?? []), ...purgesOfDamaged(DatabaseSync, movedTo)] : [],
+  });
+  live.purges = purges;
+  const finishPurges = (opts) => {
+    const had = purges.pending().length > 0;
+    const done = purges.finish(opts);
+    if (had && done) truncateWal(); // a lifted term was on that list
+    return done;
+  };
+  // T-344: whole lines only; a line a full disk refused waits and is written first next time. T-356: nothing is
+  // written before what was deleted is gone.
+  const archive = createArchiveWriter(archiveFile, {
+    fs: {
+      ...fs,
+      append(to, line) {
+        if (!finishPurges()) throw Object.assign(new Error(purges.error()?.message), { code: purges.error()?.code });
+        fs.append(to, line);
+      },
+    },
+  });
+  let recovery = null;
+  if (movedTo) {
+    const { entries, mutes, skipped } = readArchive(archiveFile, { read: readWithoutDeleted(purges.pending()) });
+    const { rows } = rowsFromArchive(entries);
+    const restored = rebuildFromArchive(db, rows, { now: now() });
+    rebuildMutes(db, mutes, { now: now(), max: MAX_MUTES });
+    recovery = { at: now(), movedTo, restored, skipped };
+  }
+  // The counter continues from the highest value the database holds.
+  let seqCounter = Number(db.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM memory`).get()?.s ?? 0);
+  const nextSeq = () => ++seqCounter;
+  const bumpSeq = (id) => {
+    const s = nextSeq();
+    db.prepare(`UPDATE memory SET seq = ? WHERE id = ?`).run(s, id);
+    return s;
+  };
+  /** T-344: the archive line of a row: its whole state, so a rebuild needs nothing else. */
+  const archiveRow = (action, row) => {
+    if (!row) return;
+    appendArchive(action, {
+      id: row.id, scope: row.scope, kind: row.kind, text: row.text, source: row.source, seq: row.seq,
+      pinned: row.pinned, expiresAt: row.expiresAt, dueAt: row.dueAt, doneAt: row.doneAt, confirmed: row.confirmed,
+    });
+  };
   /**
    * 把 WAL 里的旧页写回并截断：被删行的旧副本不能留在 memory.db-wal 里。
    * A-42: while another connection holds a read transaction (a second plugin instance on the same
@@ -405,27 +499,32 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
     walTimer = setTimeout(retry, walRetryMs);
     walTimer.unref?.();
   };
-  /** 真删一批行，并清掉它们在存档里的痕迹。 */
+  /** 真删一批行，并清掉它们在存档里的痕迹。T-356: what the archive still holds is remembered with the deletion itself. */
   const hardDelete = (ids) => {
     if (ids.length === 0) return 0;
     const del = db.prepare(`DELETE FROM memory WHERE id = ?`);
-    let n = 0;
-    for (const id of ids) n += Number(del.run(id).changes ?? 0);
-    purgeArchive(archiveFile, ids);
+    const n = purges.run(purgeIds(ids), () => ids.reduce((sum, id) => sum + Number(del.run(id).changes ?? 0), 0));
+    archive.forget(ids);
+    finishPurges();
     truncateWal();
     return n;
   };
   const appendArchive = (action, payload) => {
-    try {
-      appendFileSync(
-        archiveFile,
-        `${JSON.stringify({ at: now(), action, ...payload })}\n`,
-        { mode: 0o600 },
-      );
-    } catch {
-      // 存档失败不影响主流程：库里的数据才是权威，存档是冗余。
-    }
+    // 存档失败不影响主流程：库里的数据才是权威，存档是冗余。T-344: but it is never half written, a refused line is
+    // retried before the next one, and the failure shows on the memory page (`writeErrorOf`).
+    archive.append({ at: now(), action, ...payload });
   };
+
+  // T-356: finish what an earlier run could not purge (or only mark). A row on that list that still exists was edited:
+  // its new text waited in memory then, so it is archived again.
+  {
+    const left = purges.pending();
+    const ids = left.some((p) => p.kind === "all")
+      ? db.prepare(`SELECT id FROM memory ORDER BY id ASC`).all().map((r) => r.id)
+      : left.filter((p) => p.kind === "id").map((p) => Number(p.value));
+    finishPurges({ force: hasMarkers(archiveFile) });
+    for (const id of ids) archiveRow("add", get(id));
+  }
 
   // T-63：旧版本软删除留下的行（原文还在）在打开时真删一遍，并清掉存档里的痕迹。
   const legacyDeleted = db
@@ -451,16 +550,30 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
 
   const insert = db.prepare(
     `INSERT INTO memory (scope, text, source, session_id, origin, created_at, updated_at, pinned, stability, difficulty, last_recalled_at,
-       kind, expires_at, due_at, evidence_at, confirmed)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       kind, expires_at, due_at, evidence_at, confirmed, seq)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const selectAll = db.prepare(
     `SELECT * FROM memory WHERE deleted_at IS NULL AND kind = ? AND scope IN (${SCOPES.map(
       () => "?",
-    ).join(",")}) ORDER BY pinned DESC, created_at DESC`,
+    ).join(",")}) ORDER BY pinned DESC, id DESC`,
   );
   const selectMutes = db.prepare(`SELECT * FROM memory_mute ORDER BY id ASC`);
   const listMutes = () => selectMutes.all().map((r) => ({ id: r.id, term: r.term, createdAt: r.created_at }));
+  /** The archive line of a muted term; it has no `id` (those are memories). */
+  const archiveMute = (m) => appendArchive("mute", { term: m.term, at: m.createdAt });
+  // Terms from before the archive held them are added; ones an older plugin took off the list go. A database that is
+  // simply gone is not a list the user emptied: the archive is left alone then, as for memories.
+  if (hadDb) {
+    const listed = listMutes();
+    const archived = readArchive(archiveFile, { read: readWithoutDeleted(purges.pending()) }).mutes;
+    const gone = archived.filter((a) => !listed.some((m) => sameTerm(m.term, a.term))).map((a) => a.term);
+    if (gone.length > 0) {
+      purges.run(purgeTerms(gone), () => gone.length);
+      finishPurges();
+    }
+    for (const m of listed) if (!archived.some((a) => sameTerm(a.term, m.term))) archiveMute(m);
+  }
   const facts = (visible) => selectAll.all("fact", ...visible).map(toMemory);
 
   /**
@@ -473,7 +586,8 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
     scope, text, source = "conversation", sessionId = null, origin = null, pinned = false,
     kind = "fact", expiresAt = null, dueAt = null, doneAt = null,
   }) {
-    const s = normalizeScope(scope);
+    const hers = isCompanionScope(scope);
+    const s = hers ? scope : normalizeScope(scope);
     if (!s) throw new Error(`invalid scope: ${scope}`);
     if (!SOURCES.includes(source)) throw new Error(`invalid source: ${source}`);
     if (!KINDS.includes(kind)) throw new Error(`invalid kind: ${kind}`);
@@ -488,11 +602,12 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
         .prepare(`SELECT id FROM memory WHERE kind = ? AND scope = ? AND text = ? AND done_at IS NULL LIMIT 1`)
         .get(kind, s, clean);
       if (same) {
-        db.prepare(`UPDATE memory SET evidence_at = ? WHERE id = ?`).run(t, same.id);
+        db.prepare(`UPDATE memory SET evidence_at = ?, seq = ? WHERE id = ?`).run(t, nextSeq(), same.id);
         if (kind === "fact") markRecalled([same.id]);
         return { ...get(same.id), restated: true };
       }
     }
+    if (hers && allowCompanionScopes(db)) truncateWal();
     const info = insert.run(
       s,
       clean,
@@ -511,12 +626,13 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
       validTime(dueAt),
       t,
       source === "conversation" ? 0 : 1,
+      nextSeq(),
     );
     const id = Number(info.lastInsertRowid);
     if (validTime(doneAt) !== null) db.prepare(`UPDATE memory SET done_at = ? WHERE id = ?`).run(validTime(doneAt), id);
     const created = get(id);
     // 全量卡：只追加，永不遗忘。库里的行会被编辑/删除，存档不会。
-    appendArchive("add", { id: created?.id, scope: s, kind, text: clean, source });
+    archiveRow("add", created);
     return created;
   }
 
@@ -547,39 +663,46 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
     const rows = selectAll.all("promise", ...scopesVisibleTo(mode)).map(toMemory);
     const open = rows.filter((r) => r.doneAt == null);
     const done = includeDone ? rows.filter((r) => r.doneAt != null) : [];
-    open.sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.createdAt - b.createdAt);
+    open.sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) || a.id - b.id);
     done.sort((a, b) => b.doneAt - a.doneAt);
     return withStatus([...open, ...done]);
   }
 
+  /** T-344: after a change of state: bump the sequence and archive the row as it is now. */
+  const afterChange = (id, n) => {
+    if (Number(n ?? 0) === 0) return get(id);
+    bumpSeq(id);
+    const row = get(id);
+    archiveRow("set", row);
+    return row;
+  };
+
   function setDone(id, done) {
-    db.prepare(`UPDATE memory SET done_at = ?, updated_at = ? WHERE id = ? AND kind = 'promise'`).run(done ? now() : null, now(), id);
-    return get(id);
+    return afterChange(id, db.prepare(`UPDATE memory SET done_at = ?, updated_at = ? WHERE id = ? AND kind = 'promise'`).run(done ? now() : null, now(), id).changes);
   }
 
   function setDue(id, dueAt) {
-    db.prepare(`UPDATE memory SET due_at = ?, updated_at = ? WHERE id = ? AND kind = 'promise'`).run(validTime(dueAt), now(), id);
-    return get(id);
+    return afterChange(id, db.prepare(`UPDATE memory SET due_at = ?, updated_at = ? WHERE id = ? AND kind = 'promise'`).run(validTime(dueAt), now(), id).changes);
   }
 
   /** T-50: pin or unpin; `expiresAt` (ms or null) is when the pin stops counting. Unpinning clears the expiry. */
   function setPinned(id, pinned, expiresAt = null) {
-    db.prepare(`UPDATE memory SET pinned = ?, expires_at = ?, updated_at = ?, evidence_at = ? WHERE id = ?`).run(
+    const n = db.prepare(`UPDATE memory SET pinned = ?, expires_at = ?, updated_at = ?, evidence_at = ? WHERE id = ?`).run(
       pinned ? 1 : 0,
       pinned ? validTime(expiresAt) : null,
       now(),
       now(),
       id,
-    );
-    return get(id);
+    ).changes;
+    return afterChange(id, n);
   }
 
   /** T-50: "still true": the user stands behind this fact, so it stops fading. */
   function confirm(id) {
     const t = now();
-    db.prepare(`UPDATE memory SET confirmed = 1, evidence_at = ?, updated_at = ? WHERE id = ?`).run(t, t, id);
+    const n = db.prepare(`UPDATE memory SET confirmed = 1, evidence_at = ?, updated_at = ? WHERE id = ?`).run(t, t, id).changes;
     markRecalled([Number(id)]);
-    return get(id);
+    return afterChange(id, n);
   }
 
   function addMute(term) {
@@ -590,13 +713,21 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
     if (same) return same;
     if (existing.length >= MAX_MUTES) throw new Error(`at most ${MAX_MUTES} muted terms`);
     const info = db.prepare(`INSERT INTO memory_mute (term, created_at) VALUES (?, ?)`).run(clean, now());
-    return listMutes().find((m) => m.id === Number(info.lastInsertRowid));
+    const added = listMutes().find((m) => m.id === Number(info.lastInsertRowid));
+    archiveMute(added); // T-344: a rebuild keeps it
+    return added;
   }
 
-  /** Deleting a muted term leaves no copy of it: secure_delete zeroes the page, the WAL is truncated. */
+  /** Deleting a muted term leaves no copy of it: secure_delete zeroes the page, the WAL is truncated, its archive line goes. */
   function removeMute(id) {
-    const n = Number(db.prepare(`DELETE FROM memory_mute WHERE id = ?`).run(Number(id)).changes ?? 0);
-    if (n > 0) truncateWal();
+    const term = listMutes().find((m) => m.id === Number(id))?.term;
+    if (term === undefined) return false;
+    const n = purges.run(purgeTerms([term]), () => Number(db.prepare(`DELETE FROM memory_mute WHERE id = ?`).run(Number(id)).changes ?? 0));
+    if (n > 0) {
+      archive.forgetMute(term);
+      finishPurges();
+      truncateWal();
+    }
     return n > 0;
   }
 
@@ -642,14 +773,17 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
   function edit(id, text) {
     const clean = scrubMemoryText(text ?? "");
     if (clean === "") throw new Error("memory text is empty after scrubbing");
-    const changed = Number(
+    const changed = purges.run(purgeIds([id]), () => {
       // T-50: an edit is the user standing behind the new text: confirmed, fresh evidence.
-      db.prepare(`UPDATE memory SET text = ?, updated_at = ?, evidence_at = ?, confirmed = 1 WHERE id = ? AND deleted_at IS NULL`).run(clean, now(), now(), id).changes ?? 0,
-    );
+      const n = Number(db.prepare(`UPDATE memory SET text = ?, updated_at = ?, evidence_at = ?, confirmed = 1 WHERE id = ? AND deleted_at IS NULL`).run(clean, now(), now(), id).changes ?? 0);
+      if (n > 0) bumpSeq(id);
+      return n;
+    });
     const row = get(id);
     if (changed > 0 && row) {
-      purgeArchive(archiveFile, [Number(id)]);
-      appendArchive("add", { id: row.id, scope: row.scope, kind: row.kind, text: row.text, source: row.source });
+      archive.forget([Number(id)]);
+      finishPurges();
+      archiveRow("add", row); // waits while the old text could not be purged
       truncateWal();
     }
     return row;
@@ -658,12 +792,12 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
   function setScope(id, scope) {
     const s = normalizeScope(scope);
     if (!s) throw new Error(`invalid scope: ${scope}`);
-    db.prepare(`UPDATE memory SET scope = ?, updated_at = ? WHERE id = ?`).run(
+    const n = db.prepare(`UPDATE memory SET scope = ?, updated_at = ? WHERE id = ?`).run(
       s,
       now(),
       id,
-    );
-    return get(id);
+    ).changes;
+    return afterChange(id, n);
   }
 
   /**
@@ -675,19 +809,30 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
     return hardDelete([Number(id)]) > 0;
   }
 
+  /** T-357: every memory of one scope (a companion the user lets go of). Returns how many. */
+  function removeScope(scope) {
+    return hardDelete(db.prepare(`SELECT id FROM memory WHERE scope = ?`).all(scope).map((r) => r.id));
+  }
+
+  /** T-357: how many memories each companion has here, by her key. */
+  function companionCounts() {
+    const rows = db.prepare(`SELECT scope, COUNT(*) AS n FROM memory WHERE scope LIKE 'companion:%' GROUP BY scope`).all();
+    return Object.fromEntries(rows.map((r) => [r.scope.slice("companion:".length), Number(r.n)]));
+  }
+
   /**
    * 删除全部记忆（T-63）：清空表、清空存档、截断 WAL。库文件留着（连接还开着），
    * 但里面已没有任何一条原文。
    * @returns {number} 删掉了几条
    */
   function removeAll() {
-    const n = Number(db.prepare(`DELETE FROM memory`).run().changes ?? 0);
+    const n = purges.run(PURGE_ALL, () => {
     db.prepare(`DELETE FROM memory_mute`).run(); // T-50: muted terms are the user's words too
-    try {
-      writeFileSync(archiveFile, "", { mode: 0o600 });
-    } catch {
-      // 存档不存在或写不了：下面照常截 WAL。
-    }
+      return Number(db.prepare(`DELETE FROM memory`).run().changes ?? 0);
+    });
+    archive.clear();
+    for (const copy of corruptCopiesIn(dir)) rmSync(copy, { force: true }); // T-344: moved-aside damaged databases
+    finishPurges(); // 存档写不了：记着，下次写之前先清
     // A-42: a rewrite interrupted between write and rename leaves this copy of the archive behind.
     rmSync(`${archiveFile}.tmp`, { force: true });
     truncateWal();
@@ -794,7 +939,7 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
       : base
           .sort((a, b) => {
             if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-            return b.updatedAt - a.updatedAt;
+            return (b.seq ?? 0) - (a.seq ?? 0) || b.id - a.id; // T-344: latest change first, by sequence not clock
           })
           .slice(0, limit);
     if (rows.length === 0) return "";
@@ -861,6 +1006,8 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
     edit,
     setScope,
     remove,
+    removeScope,
+    companionCounts,
     removeAll,
     markRecalled,
     exportAll,
@@ -879,6 +1026,12 @@ export function openMemoryStore({ dir, now = () => Date.now(), walRetryMs = 1000
     mutedTermsFor,
     /** 最近一次推进衰减的错误（null = 正常）。诊断与测试用。 */
     recallErrorOf: () => recallError,
+    /** T-344: the last recovery from a damaged or missing database ({at, movedTo, restored, skipped}), or null. */
+    recoveryOf: () => recovery,
+    /** T-344: why the archive could not be written ({code, message}) while lines wait for the disk, or null. */
+    writeErrorOf: () => archive.error() ?? purges.error(),
+    /** T-344: purge and write what waits for the disk; true when nothing waits any more. */
+    flushArchive: () => finishPurges() && archive.flush(),
     close,
   };
 }
@@ -909,6 +1062,7 @@ function toMemory(row) {
     doneAt: row.done_at ?? null,
     evidenceAt: row.evidence_at ?? row.updated_at ?? null,
     confirmed: row.confirmed === 1,
+    seq: row.seq ?? row.id, // T-344
   };
 }
 

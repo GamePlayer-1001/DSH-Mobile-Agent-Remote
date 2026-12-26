@@ -11,8 +11,8 @@
  *
  * 选 SHA-256（而不是 BLAKE2s）是为了让 Flutter 端除了 X25519 与 ChaCha20-Poly1305 之外只需要它已有的 `crypto` 包。
  *
- * ⚠ 一致性：本实现按规范逐步实现，并做了往返 / 篡改 / 重放 / 身份冒充等性质测试，但**尚未对照官方测试向量**
- * （本环境不联网，拿不到）。`test/vectors/` 里留了接入点；上线前必须用官方向量（cacophony / snow）核对。
+ * 一致性：除往返 / 篡改 / 重放 / 身份冒充等性质测试外，发起方与响应方都对照了官方测试向量（cacophony 与 snow，
+ * test/vectors/noise-official-ik.json，T-224），逐字节一致；手机端 Dart 发起方跑同一份向量。
  */
 import { EMPTY, aeadDecrypt, aeadEncrypt, concat, equalBytes, hkdf, sha256, x25519Dh, x25519Generate, x25519PublicOf } from "./crypto.js";
 

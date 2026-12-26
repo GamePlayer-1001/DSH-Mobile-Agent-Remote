@@ -189,7 +189,7 @@ window.__ModuleLoader__.load({
 			".dshmr-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}",
 			".dshmr-card{box-sizing:border-box;width:100%;display:flex;flex-direction:column;gap:12px;min-width:0;padding:14px 16px;border:.5px solid var(--dsw-alias-settings-card-stroke,rgba(128,128,128,.25));background:var(--dsw-alias-settings-card-fill,transparent);border-radius:var(--dsw-radius-xl,12px)}",
 			".dshmr-lan{order:1}.dshmr-remote{order:2}.dshmr-devices{order:4}.dshmr-awake{order:5}",
-			".dshmr-wide,.dshmr-devices,.dshmr-peers,.dshmr-awake,.dshmr-hub{grid-column:1/-1}.dshmr-peers{order:4}.dshmr-hub{order:6}",
+			".dshmr-wide,.dshmr-devices,.dshmr-peers,.dshmr-awake,.dshmr-hub,.dshmr-outside{grid-column:1/-1}.dshmr-peers{order:4}.dshmr-hub{order:6}.dshmr-outside{order:7}",
 			".dshmr-in{flex:1;min-width:0;padding:4px 8px;border-radius:8px;border:.5px solid var(--dsw-alias-border-l3,rgba(128,128,128,.35));background:none;font:inherit;font-size:12px;color:inherit}",
 			".dshmr-head{display:flex;align-items:center;gap:8px;min-height:22px}",
 			".dshmr-title{font-size:14px;line-height:22px;font-weight:500}",
@@ -489,6 +489,21 @@ window.__ModuleLoader__.load({
 					"d:" + d.id
 				);
 			}
+			// T-371 (D130): a phone another computer of the owner's introduced waits here. Nothing pairs without this answer.
+			function introCard(requests) {
+				if (!Array.isArray(requests) || requests.length === 0) return null;
+				function answer(r, accept) {
+					relayCall("/intro/answer", "POST", { key: r.key, accept: accept }).then(load, function (e) { toast(String(e.message)); });
+				}
+				var rows = requests.map(function (r) {
+					return E("div", { className: "dshmr-row", children: [
+						E("span", { className: "dshmr-name", title: "由「" + (r.fromName || r.from) + "」介绍", children: r.name + "（由「" + (r.fromName || r.from) + "」介绍）" }, "n"),
+						E("button", { className: "dshmr-btn dshmr-primary", onClick: function () { answer(r, true); }, children: "配对" }, "y"),
+						E("button", { className: "dshmr-btn dshmr-quiet", onClick: function () { if (window.confirm("拒绝「" + r.name + "」？这台手机以后不能再经介绍连这台电脑，要连只能扫这台电脑自己的二维码。")) answer(r, false); }, children: "拒绝" }, "x"),
+					] }, "i:" + r.key);
+				});
+				return card("dshmr-intro", "配对这台手机吗", null, [E("div", { className: "dshmr-rows", children: rows }, "rows")], [fold("说明", ["你的另一台电脑把这台电脑介绍给了这台手机。只有在这里点「配对」，手机才能连上这台电脑；不认识就拒绝。"], "help")], "intro");
+			}
 			function devicesCard(devices) {
 				var rows = devices.length === 0 ? [E("div", { className: "dshmr-empty", children: "还没有设备" }, "none")] : devices.map(deviceRow);
 				var lanOnly = devices.filter(function (d) { return d.via === "lan"; }).map(function (d) { return d.name; });
@@ -510,7 +525,7 @@ window.__ModuleLoader__.load({
 			var peersOn = data.peers === true; // T-94: only with the Agent Hub on
 			// T-71: the relay is off but the encrypted LAN path is on. Phones paired on the LAN still
 			// need a list and a way to revoke them; nothing about remote access is shown.
-			if (!data.enabled && data.lanNoise && !relayUi.advertiseWhenOff) return [devicesCard(devices), peersOn ? E(PeersCard, { remote: false }, "peers") : null];
+			if (!data.enabled && data.lanNoise && !relayUi.advertiseWhenOff) return [introCard(data.introRequests), devicesCard(devices), peersOn ? E(PeersCard, { remote: false }, "peers") : null];
 			if (!data.enabled) {
 				if (!relayUi.advertiseWhenOff) return null;
 				return card(
@@ -553,11 +568,88 @@ window.__ModuleLoader__.load({
 					: E("div", { className: "dshmr-center", children: E("button", { className: "dshmr-btn dshmr-primary", disabled: busy, onClick: createPairing, children: pairing ? "二维码已过期，重新生成" : "生成配对二维码" }, "gen") }, "pair");
 			return [
 				card("dshmr-remote", REMOTE_TITLE, [E("span", { className: "dshmr-chip " + connection.tone, "aria-label": "远程连接：" + connection.text, children: connection.text }, "status")], [offlineNote(data.offline), pairBody], [fold("说明", REMOTE_HELP, "help")], "remote"),
+				introCard(data.introRequests),
 				devicesCard(devices),
 				peersOn ? E(PeersCard, { remote: true }, "peers") : null,
 			];
 		}
 		exports.RelayPanel = RelayPanel;
+
+		/**
+		 * 插件更新卡片（老板 2026-12-24：这一页也要有更新按钮，并且能把插件更新掉）。
+		 * 数据来自 /m/api/relay/plugin-update（只给电脑本机桌面）：电脑自己的 DSH 列出的、比已装版本新的正式版。
+		 * 没有新版本时整张卡片不出现；点「更新」先确认，再由 DSH 自己的插件管理器安装，卡片显示进行到哪一步。
+		 * 测试版只能手动安装（老板 2026-12-18 的规则），这里不提供。
+		 */
+		var UPDATE_STEPS = { "waiting-idle": "等待当前任务结束…", checking: "正在检查…", removing: "正在移除旧版本…", installing: "正在安装…", restoring: "安装失败，正在恢复旧版本…" };
+		function updateResultText(u) {
+			if (!u) return "";
+			if (u.state === "done") return "已更新到 " + u.to + "。";
+			if (u.state === "restart-required") return "已安装 " + u.to + "，重启 DSH 后生效。";
+			if (u.state === "restored") return "更新没有成功，已恢复到 " + u.from + "。";
+			if (u.state === "broken") return "更新失败，旧版本也没能恢复。请在电脑上运行：dsh plugin add @dsh-mobile/mobile-remote";
+			if (u.state === "refused" || u.state === "failed") return "更新没有成功，仍是 " + u.from + "。";
+			return "";
+		}
+		exports.updateResultText = updateResultText;
+		function PluginUpdateCard() {
+			var hook = useState({ status: "loading" });
+			var st = hook[0];
+			var set = function (patch) { hook[1](function (o) { return Object.assign({}, o, patch); }); };
+			function load() {
+				return relayCall("/plugin-update", "GET").then(
+					function (d) { set({ status: "ready", installed: d.installed, to: d.recommended || null, hmr: d.hmr, update: d.update || null, busy: d.running === true || (d.update && d.update.state === "running") }); },
+					function () { set({ status: "none" }); }
+				);
+			}
+			useEffect(function () { load(); }, []);
+			useEffect(
+				function () {
+					if (!st.busy) return undefined;
+					var h = setInterval(function () {
+						relayCall("/plugin-update/status", "GET").then(
+							function (s) {
+								var u = s.update || null;
+								if (u && u.state === "running") return set({ update: u });
+								set({ busy: false, update: u });
+								load();
+							},
+							// 带热更新时旧的插件会停一下，这一下请求会失败：继续问。
+							function () {}
+						);
+					}, 2000);
+					return function () { clearInterval(h); };
+				},
+				[st.busy]
+			);
+			function start() {
+				if (!st.to || st.busy) return;
+				var note = st.hmr === false ? "安装后需要重启 DSH 才生效。" : "更新时手机会断开几秒，然后自动连回。";
+				if (!window.confirm("把插件从 " + st.installed + " 更新到 " + st.to + "？" + note)) return;
+				set({ busy: true, update: { state: "running", step: "checking", from: st.installed, to: st.to } });
+				relayCall("/plugin-update", "POST", { version: st.to, confirm: true }).then(
+					function () {},
+					function (e) { set({ busy: false, update: null }); toast("没有开始更新：" + String((e && e.message) || e)); }
+				);
+			}
+			if (st.status !== "ready") return null;
+			var u = st.update;
+			// 结果只在刚结束的十分钟里显示（下次打开这一页不再提起）。
+			var recent = u && u.state !== "running" && typeof u.finishedAt === "number" && Date.now() - u.finishedAt < 10 * 60 * 1000;
+			if (!st.busy && !st.to && !recent) return null;
+			var body = [];
+			if (st.busy) {
+				body.push(E("div", { className: "dshmr-note", children: UPDATE_STEPS[(u && u.step) || "checking"] || "正在更新…" }, "step"));
+			} else {
+				if (recent) body.push(E("div", { className: "dshmr-note", children: updateResultText(u) }, "result"));
+				if (st.to) {
+					body.push(E("div", { className: "dshmr-note", children: "当前 " + st.installed + "，可以更新到 " + st.to + "。" }, "offer"));
+					body.push(E("div", { className: "dshmr-actions", children: E("button", { className: "dshmr-btn dshmr-primary", onClick: start, children: "更新" }, "go") }, "act"));
+				}
+			}
+			return card("dshmr-wide dshmr-update", "插件更新", [], body, [], "update-card");
+		}
+		exports.PluginUpdateCard = PluginUpdateCard;
 
 		/**
 		 * 「其他电脑」（T-94）：这台电脑作为协作讨论的主持电脑，以「电脑」身份连到别的电脑。
@@ -903,6 +995,119 @@ window.__ModuleLoader__.load({
 
 
 		/**
+		 * 外部连接（T-317）：这台电脑上的别的程序连到 Agent Hub。开关、连接列表（级别、最近使用、断开）和创建令牌，
+		 * 读写 /m/api/agent-hub/outside（只给电脑本机桌面，不带访问口令）。令牌只在创建时显示这一次。
+		 * 多 Agent 没在运行时接口回 404，整张卡片不显示。
+		 */
+		var OUTSIDE_LEVELS = { read: "只读", send: "可以发消息", start: "可以开新会话" };
+		function OutsideCard() {
+			var stHook = useState(null);
+			var st = stHook[0];
+			var setSt = stHook[1];
+			var formHook = useState({ name: "", level: "read", busy: false, added: null });
+			var form = formHook[0];
+			var setForm = formHook[1];
+			var url = "/m/api/agent-hub/outside";
+
+			function call(body) {
+				return fetch(url, {
+					method: body ? "POST" : "GET",
+					headers: { accept: "application/json", "content-type": "application/json" },
+					cache: "no-store",
+					body: body ? JSON.stringify(body) : undefined,
+				}).then(function (res) {
+					return res.json().then(function (json) {
+						if (!res.ok || !Array.isArray(json.connections)) throw new Error(String(json.detail || json.error || "HTTP " + res.status));
+						return json;
+					});
+				});
+			}
+
+			useEffect(function () {
+				var alive = true;
+				function load() {
+					call().then(
+						function (s) {
+							if (alive) setSt(s);
+						},
+						function () {}
+					);
+				}
+				load();
+				var h = setInterval(load, 5000);
+				return function () {
+					alive = false;
+					clearInterval(h);
+				};
+			}, []);
+
+			if (!st) return null;
+			function set(change) {
+				setForm(function (f) { return Object.assign({}, f, change); });
+			}
+			function send(body, then) {
+				set({ busy: true });
+				call(body).then(
+					function (s) {
+						set(Object.assign({ busy: false }, then ? then(s) : {}));
+						setSt(s);
+					},
+					function (err) {
+						set({ busy: false });
+						toast("操作失败：" + ((err && err.message) || err));
+					}
+				);
+			}
+			var name = "允许这台电脑上的程序连接";
+			var now = Date.now();
+			var rows = st.connections.map(function (c) {
+				return E("div", { className: "dshmr-row", children: [
+					E("span", { className: "dshmr-name", title: c.name, children: c.name }, "n"),
+					E("span", { className: "dshmr-tag dshmr-tag-plain", children: OUTSIDE_LEVELS[c.level] || c.level }, "l"),
+					E("span", { className: "dshmr-when", title: "最近一次使用（DSH 启动以来）", children: c.lastUsedAt ? relativeTime(c.lastUsedAt, now) : "启动后未用过" }, "w"),
+					E("button", { className: "dshmr-btn dshmr-quiet", disabled: form.busy, onClick: function () { if (window.confirm("断开「" + c.name + "」？它的令牌立刻失效，它启动的 Agent 也会结束。")) send({ cut: c.id }, function () { return form.added && form.added.id === c.id ? { added: null } : {}; }); }, children: "断开" }, "x"),
+				] }, c.id);
+			});
+			var added = form.added
+				? E("div", { className: "dshmr-box dshmr-box-warn", children: [
+					E("div", { children: "令牌只显示这一次，现在复制；关掉后无法再查看。" }, "h"),
+					E("div", { className: "dshmr-url", children: form.added.token }, "t"),
+					E("div", { className: "dshmr-url", children: "MCP 地址：http://127.0.0.1:" + st.port + "/mcp" }, "u"),
+					E("div", { className: "dshmr-actions", children: [
+						E("button", { className: "dshmr-btn", onClick: function () { copyText(form.added.token); }, children: "复制令牌" }, "cp"),
+						E("button", { className: "dshmr-btn", onClick: function () { set({ added: null }); }, children: "我已保存" }, "x"),
+					] }, "a"),
+				] }, "added")
+				: null;
+			var create = E("div", { className: "dshmr-actions", children: [
+				E("input", { className: "dshmr-in", value: form.name, maxLength: 60, placeholder: "给这个连接起个名字", "aria-label": "连接名称", onChange: function (e) { set({ name: e.target.value }); } }, "n"),
+				E("select", { className: "dshmr-btn", value: form.level, "aria-label": "访问级别", onChange: function (e) { set({ level: e.target.value }); }, children: Object.keys(OUTSIDE_LEVELS).map(function (l) { return E("option", { value: l, children: OUTSIDE_LEVELS[l] }, l); }) }, "l"),
+				E("button", { className: "dshmr-btn dshmr-primary", disabled: form.busy, onClick: function () { send({ add: { name: form.name, level: form.level } }, function (s) { return { name: "", added: s.added }; }); }, children: "创建令牌" }, "go"),
+			] }, "create");
+			return card(
+				"dshmr-outside",
+				"外部连接",
+				null,
+				[
+					E("div", { className: "dshmr-set", children: [
+						E("div", { children: [
+							E("div", { className: "dshmr-set-name", children: name }, "n"),
+							E("div", { className: "dshmr-set-desc", children: "开启后，这台电脑上持有令牌的程序可以读取 Agent 或给它发消息，可以拒绝审批，但永远不能批准（批准只在手机上）。" }, "d"),
+						] }, "t"),
+						E("button", { type: "button", role: "switch", className: "dshmr-switch", "aria-checked": st.enabled ? "true" : "false", "aria-label": name, disabled: form.busy, onClick: function () { send({ enabled: !st.enabled }); } }, "s"),
+					] }, "set"),
+					st.failure ? E("div", { className: "dshmr-state dshmr-bad", children: "无法监听 127.0.0.1:" + st.port + "（" + st.failure + "）" }, "fail") : null,
+					rows.length ? E("div", { className: "dshmr-rows", children: rows }, "rows") : null,
+					added,
+					create,
+				],
+				[],
+				"outside-card"
+			);
+		}
+		exports.OutsideCard = OutsideCard;
+
+		/**
 		 * 设置页 section：连接移动端设备。三张卡片：
 		 * 1. 局域网配对（LanPairing，默认、加密、免费）。拿不到加密配对时（LAN 桥没开）只说明怎样打开 LAN 桥；
 		 *    不加密的旧二维码已去掉（D44 / T-127）。
@@ -956,11 +1161,13 @@ window.__ModuleLoader__.load({
 			} else if (lan === true) {
 				lanFolds = [fold("说明", LAN_HELP, "help")];
 			}
-			var cards = [card("dshmr-lan" + (lan === false ? " dshmr-wide" : ""), "局域网配对", [], lanBody, lanFolds, "lan-card")];
+			// 有新版本时排在最前（没有就不占地方）。
+			var cards = [E(PluginUpdateCard, {}, "update"), card("dshmr-lan" + (lan === false ? " dshmr-wide" : ""), "局域网配对", [], lanBody, lanFolds, "lan-card")];
 			cards.push(E(RelayPanel, { onCredentialsChanged: function () { setReloadKey(function (k) { return k + 1; }); } }, "relay"));
 			// T-106：放在最后；要等 qr-config 给出口令和挂载路径。
 			if (data.status === "ready") cards.push(E(KeepAwakeCard, { basePath: data.basePath, token: data.token }, "awake"));
 			cards.push(E(HubSettingCard, {}, "hub")); // 0.35-hub-panel: desktop only, no token
+			cards.push(E(OutsideCard, {}, "outside")); // T-317: desktop only, no token
 			return E("div", {
 				className: "dshmr",
 				children: [E("style", { children: CSS }, "css"), E("div", { className: "dshmr-grid", children: cards }, "grid")],

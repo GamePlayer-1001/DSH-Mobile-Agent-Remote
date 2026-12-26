@@ -2,7 +2,8 @@
  * The agents on this computer: registry entries matched to installed commands, how to start each one, and a health
  * check (T-88, plan §5.13, D22).
  *
- * States (docs/archive/EXECUTION-R5.md T-88): `not-installed` (no command, or Claude/Codex without their adapter: then
+ * Only installed agents are listed: an entry whose command is not found on this computer is left out (owner,
+ * 2026-12-11). States (docs/archive/EXECUTION-R5.md T-88): `not-installed` (Claude/Codex without their adapter: then
  * `adapter.installed` is false and `command.found` true, so the app can offer the install), `not-logged-in`,
  * `ready`, `error`. The health check starts the agent once, runs `initialize` and reads the name and version it
  * reports; that self-reported name is the one the app shows (D22). For Claude and Codex it also asks the agent's own
@@ -15,19 +16,24 @@
  * (or `not-installed` when its command or adapter is missing).
  */
 import { execFile } from "node:child_process";
+import { homedir } from "node:os";
 import { delimiter } from "node:path";
 import { AcpClient, isAuthError, spawnPlan } from "./client.js";
-import { ADAPTERS, adapterEntry } from "./install.js";
+import { ADAPTERS, installedAdapter, usableAdapterEntry } from "./install.js";
+import { isDeadShim, realExecutable } from "../win-launch.js";
 import { acpDir, commonBinDirs, isRefusedCommand, loadRegistry, matchInstalled, trustedAgents } from "./registry.js";
+import { HUB_AGENT_ENV, asCatalogEntry, commandProblem, customAgentsStamp, readCustomAgents } from "./custom-agents.js"; // T-405
 
 const HEALTH_TTL_MS = 10 * 60_000;
 /** How long a health check waits for `initialize` (a cold `npx`-style start can be slow). */
 export const DEFAULT_HEALTH_TIMEOUT_MS = 20_000;
-const ALWAYS_LISTED = new Set(Object.keys(ADAPTERS)); // Claude and Codex show up even when absent, with install hints
 
-/** Environment for a started agent: ours, with the usual install folders appended to PATH (GUI apps lack them). */
+/**
+ * Environment for a started agent: ours, with the usual install folders appended to PATH (GUI apps lack them), and
+ * T-405's marker: the custom-agent command line refuses to write from anything started with it.
+ */
 function agentEnv(base = process.env, extra = {}) {
-	const env = { ...base, ...extra };
+	const env = { ...base, ...extra, [HUB_AGENT_ENV]: "1" };
 	const extraDirs = commonBinDirs({ env: base });
 	const key = process.platform === "win32" && env.PATH === undefined && env.Path !== undefined ? "Path" : "PATH";
 	const parts = String(env[key] ?? "").split(delimiter).filter(Boolean);
@@ -35,6 +41,9 @@ function agentEnv(base = process.env, extra = {}) {
 	env[key] = parts.join(delimiter);
 	return env;
 }
+
+/** Where the command was found, for the phone's agent page: the home folder as `~`, so no user name goes out. */
+const shownPath = (path, home = homedir()) => (home && path.toLowerCase().startsWith(home.toLowerCase()) ? `~${path.slice(home.length)}` : path);
 
 const run = (command, args, { env, timeoutMs = 10_000 } = {}) => new Promise((resolve) => {
 	try {
@@ -74,21 +83,31 @@ export async function adapterLoggedIn(id, commandPath, { env = process.env, runI
 export function createAgentCatalog({
 	dir = acpDir(), env = process.env, fetchImpl, offline = false, now = Date.now, healthTimeoutMs = DEFAULT_HEALTH_TIMEOUT_MS,
 	clientFactory = (spec) => new AcpClient(spec, { clientInfo: { name: "dsh-mobile-remote", version: "health-check" } }),
-	loginCheck = adapterLoggedIn, registry, trusted, findOpts = {}, track,
+	loginCheck = adapterLoggedIn, registry, trusted, findOpts = {}, track, platform = process.platform,
+	customAgents = () => readCustomAgents({ dir }).agents, customStamp = () => customAgentsStamp(dir),
 } = {}) {
 	let matched = null; // id -> matched entry
 	let registrySource = null;
 	let matchedAt = 0;
+	let customAt = null; // T-405: the custom-agents file's stamp when it was last read
 	const health = new Map(); // id -> { state, name?, version?, detail?, at }
 	const inflight = new Map();
 
 	async function refreshMatches(force = false) {
-		if (matched && !force && now() - matchedAt < HEALTH_TTL_MS) return matched;
+		const stamp = customStamp();
+		if (matched && !force && now() - matchedAt < HEALTH_TTL_MS && stamp === customAt) return matched;
 		const reg = registry ? await registry() : await loadRegistry({ dir, fetchImpl, offline, now });
 		registrySource = reg.source ?? null;
 		const found = matchInstalled(reg.agents ?? [], { env, ...findOpts, trusted: trusted ?? trustedAgents() });
-		matched = new Map(found.filter((a) => a.commandPath || ALWAYS_LISTED.has(a.id)).map((a) => [a.id, a]));
+		// Only agents installed on this computer (their command resolves here) are listed: an agent that is not
+		// installed is never shown, Claude and Codex included (owner, 2026-12-11). Claude or Codex installed without
+		// their adapter is still listed: the agent is here, and the app offers the adapter install.
+		matched = new Map(found.filter((a) => a.commandPath && !isDeadShim(a.commandPath, { platform, ...findOpts })).map((a) => [a.id, a]));
+		// T-405: the user's custom agents (entered on this computer only, lib/acp/custom-agents.js); never over a registry id.
+		for (const c of customAgents()) if (!matched.has(c.id)) matched.set(c.id, asCatalogEntry(c));
+		for (const id of health.keys()) if (id.startsWith("custom-") && !matched.has(id)) health.delete(id);
 		matchedAt = now();
+		customAt = stamp;
 		return matched;
 	}
 
@@ -96,12 +115,15 @@ export function createAgentCatalog({
 	function launchSpecOf(a, cwd) {
 		if (!a?.commandPath) return { spec: null, reason: "not-installed" };
 		if (a.adapter) {
-			const entry = adapterEntry(a.id, dir);
+			const entry = usableAdapterEntry(a.id, dir);
 			if (!entry) return { spec: null, reason: "adapter-missing" };
 			const adapter = ADAPTERS[a.id];
-			return { spec: { command: process.execPath, args: [entry], env: agentEnv(env, { [adapter.envVar]: a.commandPath }), cwd } };
+			// Under the desktop app our own executable is Electron, which runs a script only when told to.
+			const asNode = process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {};
+			return { spec: { command: process.execPath, args: [entry], env: agentEnv(env, { ...asNode, [adapter.envVar]: realExecutable(a.commandPath, { platform, env, ...findOpts }) ?? a.commandPath }), cwd } };
 		}
 		if (isRefusedCommand(a.commandPath)) return { spec: null, reason: "not-installed" };
+		if (a.custom && commandProblem(a.commandPath, { platform })) return { spec: null, reason: "not-installed" }; // checked again at each start
 		return { spec: { command: a.commandPath, args: [...a.launch.args], env: agentEnv(env, a.launch.env), cwd } };
 	}
 
@@ -145,9 +167,11 @@ export function createAgentCatalog({
 
 	const view = (a, h) => {
 		const adapter = a.adapter ? ADAPTERS[a.id] : null;
-		const missing = !a.commandPath ? "not-installed" : adapter && !adapterEntry(a.id, dir) ? "adapter-missing" : null;
+		const installed = adapter && installedAdapter(a.id, dir);
+		const missing = !a.commandPath ? "not-installed" : adapter && !installed ? "adapter-missing" : null;
 		return {
 			id: a.id,
+			...(a.custom ? { custom: true } : {}), // T-405: added on the computer; the phone only shows and switches it
 			// The name the agent reports about itself (D22); the registry's name until it has been started once.
 			name: h?.name ?? a.name,
 			version: h?.version ?? null,
@@ -155,8 +179,8 @@ export function createAgentCatalog({
 			checked: Boolean(h),
 			...(!h && missing ? { detail: missing } : {}),
 			...(h?.detail ? { detail: h.detail } : {}),
-			command: { name: a.commandName, found: Boolean(a.commandPath) },
-			adapter: adapter ? { required: true, installed: Boolean(adapterEntry(a.id, dir)), version: adapter.version, approxMb: adapter.approxMb } : null,
+			command: { name: a.commandName, found: Boolean(a.commandPath), ...(a.commandPath ? { path: shownPath(a.commandPath) } : {}) },
+			adapter: adapter ? { required: true, installed: Boolean(installed), version: adapter.version, ...(installed && installed.version !== adapter.version ? { installedVersion: installed.version } : {}), approxMb: adapter.approxMb } : null,
 			...(h?.capabilities ? { capabilities: h.capabilities } : {}),
 		};
 	};
@@ -172,7 +196,7 @@ export function createAgentCatalog({
 			const hs = await Promise.all(all.map((a) => (check(a.id) ? healthOf(a, refresh) : cached ? health.get(a.id) ?? null : null)));
 			return all.map((a, i) => view(a, hs[i]));
 		},
-		/** One agent's view, or null when it is not on this computer and not always listed. */
+		/** One agent's view, or null when it is not installed on this computer. */
 		async get(id, { refresh = false, check = true } = {}) {
 			const m = await refreshMatches(false);
 			const a = m.get(id);

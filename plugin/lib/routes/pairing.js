@@ -13,14 +13,57 @@ import { b64u as relayB64u } from "../relay/crypto.js";
 import { pairingFingerprint as pairingFingerprintOf } from "../relay/fingerprint.js";
 import { RETIRED_ROOM_MS, retireIdentity, rotateIdentity } from "../relay/identity.js";
 import { buildPairingUri } from "../relay/pairing.js";
+import { activeTunnelUrls } from "../relay/own-tunnel.js";
+import { readOwnRoutes } from "../relay/own-routes.js";
 import { peersOf } from "../peer/index.js";
 import { NOT_HANDLED } from "./route-groups.js";
+import { INTRO_PATHS, handleIntroRoutes, wireIntro } from "./intro.js";
+
+/** A pairing code cannot be made right now (409); `code` is the API error code. */
+export class PairingUnavailable extends Error {
+	constructor(code, message) {
+		super(message);
+		this.code = code;
+	}
+}
+
+/**
+ * Make a one-use pairing code and its link (the desktop's QR). Shared by `POST /relay/pairing` and the first-start
+ * pairing page (T-296, lib/first-pair-page.js), which runs in-process because hosts with route auth refuse a
+ * browser or CLI without a DSH login there.
+ */
+export function createPairingCode(deps, { lanOnly = true, kind, deviceName } = {}) {
+	const { lanNoiseUrls } = deps;
+	// T-71 (D-01, C-15): `mode: "lan"` is the desktop's default QR, an encrypted pairing on the
+	// local network (free, no account). With the relay allowed it also names the relay and the
+	// phone counts as a relay device: away from home it needs the PC on the relay to set up a
+	// direct (P2P) connection (owner, 2026-11-26). With `relay.enabled: false` it stays LAN only.
+	// Anything else is the remote-access QR (relay + LAN), which needs the relay.
+	if (lanOnly) {
+		if (!deps.relay || (lanNoiseUrls().length === 0 && activeTunnelUrls().length === 0)) throw new PairingUnavailable("lan-noise-unavailable", "局域网加密通道不可用（LAN 桥没有在监听）/ the encrypted LAN path is not available (the LAN bridge is not listening)");
+	} else if (!deps.relay?.remote) {
+		throw new PairingUnavailable("relay-disabled", "未启用中继：在 cordis.patch.yml 的 mobile-remote 配置里设置 relay.enabled 与 relay.urls");
+	}
+	// T-62 fix: a code made now would carry the key that is about to be replaced.
+	if (deps.relay.rotating) throw new PairingUnavailable("relay-rotating", "正在更换中继密钥，请稍后再试 / the relay key is being replaced; try again in a moment");
+	// T-89 (audit F1): the owner says on this desktop what the code pairs; a device's own word can only make it a computer.
+	const { otp, expiresAt } = deps.relay.devices.createPairing(typeof deviceName === "string" ? deviceName : undefined, { relay: deps.relay.remote === true, kind: kind === "computer" ? "computer" : "phone" });
+	deps.relay.demand.sync(); // 有了配对码：现在才连中继，等手机来（码过期没人用就再断开）
+	// lan=（B8）：手机在家时直接在局域网上走同一套加密，不必绕中继
+	const uri = buildPairingUri({ relays: deps.relay.remote === true ? deps.relay.urls : [], roomId: deps.relay.identity.roomId, pcPub: deps.relay.identity.x.pub, otp, name: deps.relay.name, lan: lanNoiseUrls(), tunnel: activeTunnelUrls() });
+	// 本机公钥指纹：手机配对时会显示同一串数字（算法见 App 的
+	// lib/relay/fingerprint.dart，两边都是 sha256 前 8 字节的十六进制）。
+	// 桌面面板把它印在二维码下面，用户才能真的「核对」而不是点一下继续。
+	// 二维码里没有任何长期秘密：一次性配对码 5 分钟内有效、只能用一次；电脑的公钥本来就不是秘密。
+	return { uri, fingerprint: pairingFingerprintOf(deps.relay.identity.x.pub), expiresAt };
+}
 
 export async function handlePairingRoutes(deps, req, res, url, rest, method, miss) {
 	const {
 		authEnabled, basePath, config, connections, ctx, dropConn, error, ipv4Addresses, lanNoiseUrls, lanPort,
 		localDesktopGate, openRetiredRoom, privateFirst, readJson, tokenInfo,
 	} = deps;
+	if (INTRO_PATHS.has(rest)) return void (await handleIntroRoutes(deps, req, res, rest, method, url)); // T-371: scan once, connect the others (no await for other paths)
 	if (rest === "/qr-config") {
 		// 桌面 GUI（dsh 设置页客户端模块）拉取"连接移动端设备"二维码数据。
 		// 二维码内容含访问口令，必须确保它只在桌面屏幕上展示。
@@ -60,11 +103,14 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 					// 待命 = 允许使用中继，但现在没有连着：没有已配对的手机，也没有有效的配对码
 					standby: !deps.relay.demand.active,
 					roomId: deps.relay.identity.roomId,
+					// T-412: the user's own routes, for lib/own-routes-cli.js (no secret: whether a TURN is set, not what it is)
+					ownRoutes: { lan: lanNoiseUrls(), tunnel: activeTunnelUrls(), turn: Boolean(readOwnRoutes().turn), p2p: Boolean(deps.relay.p2p) },
 					publicKey: relayB64u.enc(deps.relay.identity.x.pub),
 					relays: deps.relay.connector.status(),
 					...((o) => (o ? { offline: o } : {}))(deps.relay.offlineWatch?.outage()), // 0.31: only while the relay link has been down for 2+ minutes
 					devices: deps.relay.devices.list(),
 					pendingPairings: deps.relay.devices.pendingPairings(),
+					...((r) => (r?.length ? { introRequests: r } : {}))(deps.relay.devices.intro?.requests()), // T-371: "配对这台手机吗"
 				}
 				: {}),
 		});
@@ -81,26 +127,16 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 		// phone counts as a relay device: away from home it needs the PC on the relay to set up a
 		// direct (P2P) connection (owner, 2026-11-26). With `relay.enabled: false` it stays LAN only.
 		// Anything else is the remote-access QR (relay + LAN), which needs the relay.
-		const lanOnly = body?.mode === "lan";
-		if (lanOnly) {
-			if (!deps.relay || lanNoiseUrls().length === 0) return error(res, 409, "lan-noise-unavailable", "局域网加密通道不可用（LAN 桥没有在监听）/ the encrypted LAN path is not available (the LAN bridge is not listening)");
-		} else if (!deps.relay?.remote) {
-			return error(res, 409, "relay-disabled", "未启用中继：在 cordis.patch.yml 的 mobile-remote 配置里设置 relay.enabled 与 relay.urls");
-		}
-		// T-62 fix: a code made now would carry the key that is about to be replaced.
-		if (deps.relay.rotating) return error(res, 409, "relay-rotating", "正在更换中继密钥，请稍后再试 / the relay key is being replaced; try again in a moment");
-		// T-89 (audit F1): the owner says on this desktop what the code pairs; a device's own word can only make it a computer.
 		if (body?.kind !== undefined && body.kind !== "phone" && body.kind !== "computer") return error(res, 400, "bad-request", "kind: phone or computer");
-		const { otp, expiresAt } = deps.relay.devices.createPairing(typeof body?.deviceName === "string" ? body.deviceName : undefined, { relay: deps.relay.remote === true, kind: body?.kind === "computer" ? "computer" : "phone" });
-		deps.relay.demand.sync(); // 有了配对码：现在才连中继，等手机来（码过期没人用就再断开）
-		// lan=（B8）：手机在家时直接在局域网上走同一套加密，不必绕中继
-		const uri = buildPairingUri({ relays: deps.relay.remote === true ? deps.relay.urls : [], roomId: deps.relay.identity.roomId, pcPub: deps.relay.identity.x.pub, otp, name: deps.relay.name, lan: lanNoiseUrls() });
+		let made;
+		try {
+			made = createPairingCode(deps, { lanOnly: body?.mode === "lan", kind: body?.kind, deviceName: body?.deviceName });
+		} catch (e) {
+			if (e instanceof PairingUnavailable) return error(res, 409, e.code, e.message);
+			throw e;
+		}
+		const { uri, fingerprint, expiresAt } = made;
 		const qr = await QRCode.toDataURL(uri, { width: 512, margin: 1, errorCorrectionLevel: "M" });
-		// 本机公钥指纹：手机配对时会显示同一串数字（算法见 App 的
-		// lib/relay/fingerprint.dart，两边都是 sha256 前 8 字节的十六进制）。
-		// 桌面面板把它印在二维码下面，用户才能真的「核对」而不是点一下继续。
-		const fingerprint = pairingFingerprintOf(deps.relay.identity.x.pub);
-		// 二维码里没有任何长期秘密：一次性配对码 5 分钟内有效、只能用一次；电脑的公钥本来就不是秘密。
 		sendJson(res, 200, { ok: true, uri, qr, fingerprint, expiresAt }, { "cache-control": "no-store" });
 		return;
 	}
@@ -169,8 +205,18 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 			// sealed answers still approved (reproduced 2026-12-01).
 			deps.phonePush?.forget(body.id, { unattributed: true });
 			deps.liveActivity?.forget(body.id, { unattributed: true });
+			// T-371: the owner's other computers that have this phone drop it too (signed with the key in use before the rotation)
+			try {
+				result.othersNotified = wireIntro(deps)?.removed(body.id, deps.relay.identity) ?? 0;
+			} catch (err) {
+				ctx.logger.warn(`mobile-remote: telling the other computers failed: ${err?.message ?? err}`);
+			}
 			result.revoked = deps.relay.devices.revoke(body.id);
 			for (const device of deps.relay.devices.list()) {
+				// T-379: every swept device's registrations go too. They kept getting pushes naming the new room, and
+				// their sealed lock-screen answers still opened: approved, and sent follow-ups.
+				deps.phonePush?.forget(device.id);
+				deps.liveActivity?.forget(device.id);
 				if (deps.relay.devices.revoke(device.id)) result.repairRequired += 1;
 			}
 			deps.relay.demand?.sync();
@@ -180,7 +226,8 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 			// Keep the old room answering "pair again" (4401) for a while (T-62 fix).
 			const until = Date.now() + RETIRED_ROOM_MS;
 			retireIdentity(join(mobileRemoteStateDir(), "relay"), deps.relay.identity, until);
-			openRetiredRoom({ identity: deps.relay.identity, until });
+			// Wait (bounded) until the old room answers: a phone dialing right after this response must hear 4401.
+			if (!(await openRetiredRoom({ identity: deps.relay.identity, until }) ?? true)) ctx.logger.warn("mobile-remote: the old room is not answering yet; a phone may see the computer as offline for a moment");
 			const next = rotateIdentity(join(mobileRemoteStateDir(), "relay"));
 			deps.relay.connector.identity = next;
 			deps.relay.identity = next;
@@ -211,6 +258,20 @@ export async function handlePairingRoutes(deps, req, res, url, rest, method, mis
 		}
 		sendJson(res, 200, result);
 		return;
+	}
+	// T-245: "Revoke pairing" on the phone. A phone that arrived through the relay or the encrypted LAN path removes
+	// itself from this computer's device list (and its push registration). It deletes its own keys, so nothing is rotated
+	// for the other phones. A phone using the access token alone has no device record: `revoked: false`.
+	if (rest === "/pairing/leave") {
+		if (requirePost(method, res)) return;
+		req.resume?.();
+		const peer = deps.relayPeerOf(req);
+		if (!peer || !deps.relay) return sendJson(res, 200, { ok: true, revoked: false });
+		deps.phonePush?.forget(peer, { unattributed: true });
+		deps.liveActivity?.forget(peer, { unattributed: true });
+		const revoked = deps.relay.devices.revoke(peer);
+		deps.relay.demand?.sync();
+		return sendJson(res, 200, { ok: true, revoked });
 	}
 	miss.now = true;
 	return NOT_HANDLED;

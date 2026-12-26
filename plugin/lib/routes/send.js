@@ -12,9 +12,12 @@ import { logAttachmentFailure, sendAttachment } from "../attachment-serve.js";
 import { guardRes, requireGet, requirePost, sendJson } from "../http-util.js";
 import { rpcError } from "../rpc-adapter.js";
 import { MAX_MESSAGE_CHARS } from "../phone-push.js";
-import { markWristMessage, sniffImageType } from "../timeline.js";
+import { MAX_IMAGES_HARD, MAX_MESSAGE_IMAGE_BYTES, totalImageBytes } from "../image-limits.js";
+import { attachmentRefOf, markWristMessage, sniffImageType } from "../timeline.js";
 import { claimWrist } from "../wrist-reply.js";
+import { buildConversationReferences, parseConversationRefs, readConversationRef, withConversationReferences } from "../conversation-mentions.js";
 import { NOT_HANDLED } from "./route-groups.js";
+import { phoneBlocks, renderBrief } from "../acp/briefs.js";
 
 export async function handleSendRoutes(deps, req, res, url, rest, method, miss) {
 	const {
@@ -33,13 +36,13 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		}
 		const body = await readJson(req, res, 64 * 1024 * 1024);
 		if (body === undefined) return;
-		const text = typeof body?.text === "string" ? body.text : "";
+		let text = typeof body?.text === "string" ? body.text : "";
 		// v3.0.0：图片附件 [{ mediaType, data(base64), name? }]——PC 端 wire 同形状。
 		// v3.0.0(热修 02)：按字节魔数核对声明类型——App 按扩展名判定（微信等保存的 WebP 常以
 		// .jpg/.png 命名），与真实字节不符时内核报 "Declared image type does not match its bytes"；
 		// 此处自动纠正为真实类型并以 warn 记录，未识别（含 HEIC）则原样交给内核裁决。
 		const images = Array.isArray(body?.images)
-			? body.images.slice(0, 20)
+			? body.images.slice(0, MAX_IMAGES_HARD)
 				.filter((im) => im && typeof im?.data === "string" && im.data !== "" && typeof im?.mediaType === "string")
 				.map((im) => {
 					const real = sniffImageType(im.data);
@@ -50,6 +53,7 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 					return im;
 				})
 			: [];
+		if (totalImageBytes(images) > MAX_MESSAGE_IMAGE_BYTES) return error(res, 413, "images-too-large-total");
 		if (text.trim() === "" && images.length === 0) return error(res, 400, "empty-text");
 		// v3.0.0(热修 05)：requestId 幂等回执——查重/占位必须在**投递之前**，保证 at-most-once。
 		const requestId = typeof body?.requestId === "string" && body.requestId !== "" ? body.requestId : undefined;
@@ -84,6 +88,13 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 			}
 		}
 		if (!target) return error(res, sessionId ? 404 : 503, sessionId ? "session-not-found" : "no-live-agent");
+		// T-212: `@` conversations. The computer reads each referenced conversation's last messages and adds them after the
+		// person's text as marked reference blocks (lib/conversation-mentions.js); the timeline leaves the blocks out.
+		const refs = wrist ? [] : parseConversationRefs(body?.refs, target.id);
+		if (refs.length) text = withConversationReferences(text, await buildConversationReferences(refs, (ref) => readConversationRef({ ctx, eventsOf: deps.eventsOf, loadDormantSession: deps.loadDormantSession, hub: deps.agentHub }, req, ref)));
+		// T-395 (B): a task the phone hands over ("Do it on the computer") gets the T-373 four-block brief, written here in
+		// its fixed form; the phone sends only what goes in blocks 2 to 4. The chat bubble leaves it out (lib/timeline.js).
+		if (!wrist && body?.brief && typeof body.brief === "object" && text.trim() !== "") text = `${text}\n\n${renderBrief({ wordsAbove: true, ...phoneBlocks(body.brief) })}`;
 		const receiptKey = requestId ? receiptKeyOf(sessionId, target.id, requestId) : null;
 		if (receiptKey) {
 			// v3.0.0(热修 08)：读取路径全量清理——未访问的旧回执同样清除并持久化（TTL 语义一致化）
@@ -218,6 +229,7 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		const sessionId = url.searchParams.get("sessionId") ?? undefined;
 		const requestId = url.searchParams.get("requestId");
 		if (!requestId || !/^[A-Za-z0-9-]{8,64}$/.test(requestId)) return error(res, 400, "bad-request", "invalid requestId");
+		if (sessionId?.startsWith("acp:") && !deps.agentHub?.maySend?.(req, sessionId)) return error(res, 404, "receipt-not-found");
 		const rootId = firstRootAgent(ctx.get("agents"))?.id;
 		const key = receiptKeyOf(sessionId, rootId, requestId);
 		// v3.0.0(热修 08)：读取路径全量清理——未访问的旧回执同样清除并持久化（TTL 语义一致化）
@@ -242,7 +254,16 @@ export async function handleSendRoutes(deps, req, res, url, rest, method, miss) 
 		if (!sessionId || !attachmentId) return error(res, 400, "bad-request", "sessionId/attachmentId required");
 		if (sessionId.startsWith("acp:") && deps.agentHub?.enabled) return deps.agentHub.attachment(req, res, sessionId, attachmentId); // R5 Agent Hub (T-90)
 		try {
-			const value = await apiRpc("session.attachment", { sessionId, attachmentId }, 30_000);
+			// 2026-12-24: DSH takes the whole reference (lib/timeline.js attachmentRefOf); a host that still reads the id
+			// alone, or an image no summary has named since this plugin started, gets the id as before.
+			const known = attachmentRefOf(attachmentId);
+			let value;
+			try {
+				value = await apiRpc("session.attachment", known ? { sessionId, attachment: known } : { sessionId, attachmentId }, 30_000);
+			} catch (err) {
+				if (!known || !/input-invalid|arguments-invalid|bad-request/.test(String(err?.code ?? ""))) throw err;
+				value = await apiRpc("session.attachment", { sessionId, attachmentId }, 30_000);
+			}
 			const ref = value?.attachment;
 			if (!ref || typeof value?.data !== "string" || value.data === "") {
 				logAttachmentFailure(ctx.logger, sessionId, attachmentId, 404, "attachment-not-found");

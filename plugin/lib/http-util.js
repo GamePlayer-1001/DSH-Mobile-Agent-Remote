@@ -10,6 +10,10 @@ export const guardRes = (res) => {
 	}
 };
 
+/** T-204: headers for a file or attachment served to the app: never sniffed into another type, and if a browser
+ *  ever renders one (HTML, SVG), it runs no script and loads nothing. */
+export const SERVED_FILE_HEADERS = Object.freeze({ "x-content-type-options": "nosniff", "content-security-policy": "default-src 'none'; sandbox" });
+
 export const sendJson = (res, status, body, headers = {}) => {
 	// v2.7.2 review(S2)：客户端中途断开后对已销毁响应 writeHead/end 会 emit 'error'，
 	// 无监听时 Node 抛未捕获异常 → 崩进程；挂一次性 noop 监听兜底

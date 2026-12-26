@@ -141,6 +141,8 @@ export function partitionInjectable(rows, { now = new Date(), limit = 20, thresh
     const as = a.retention * a.weight;
     const bs = b.retention * b.weight;
     if (bs !== as) return bs - as;
+    // T-344: the latest change first by sequence, not by wall time (a clock set back must not reorder).
+    if (a.row.seq != null && b.row.seq != null) return b.row.seq - a.row.seq;
     const au = Number(a.row.updatedAt ?? a.row.updated_at ?? 0);
     const bu = Number(b.row.updatedAt ?? b.row.updated_at ?? 0);
     return bu - au;

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mobile/mobile-remote",
-  "version": "3.7.0",
+  "version": "3.8.0",
   "description": "DSH Mobile-Agent Remote：把 DeepSeek Harness 变成随身控制台——手机远程发消息派活、看进度、收通知、审批决策、管理会话；配套 Flutter App（Android、iPhone / iPad）",
   "homepage": "https://dsh.claud.ing/",
   "repository": {
@@ -15,8 +15,17 @@
   "type": "module",
   "main": "lib/index.js",
   "icon": "assets/plugin-icon.png",
+  "dshMobile": {
+    "releaseNote": {
+      "en": "Check for active tasks before updating plugins or connectors from your phone. Confirm the running version after reconnecting.",
+      "zh-CN": "手机更新插件或连接组件前检查运行中的任务，重连后核对实际运行版本。"
+    }
+  },
   "bin": {
-    "dsh-mobile-agents": "lib/acp/cli.js"
+    "dsh-mobile-agents": "lib/acp/cli.js",
+    "dsh-mobile-autostart": "lib/autostart-cli.js",
+    "dsh-mobile-pair": "lib/pair-cli.js",
+    "dsh-mobile-routes": "lib/own-routes-cli.js"
   },
   "exports": {
     ".": "./lib/index.js",

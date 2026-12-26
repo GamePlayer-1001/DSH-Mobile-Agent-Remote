@@ -116,7 +116,9 @@ export function createWristSender({ ctx, resumeDormantAgent, heldQueue, heldOf, 
 	// T-148: `voice` (a watch app's dictation, from the sealed answer) keeps the "from watch, voice" mark.
 	return async (sessionId, text, id, { voice = false } = {}) => {
 		if (seen && !(await claimWrist(seen, id))) return true; // the live link delivered this reply
+		const leave = hub()?.enterWork?.();
 		try {
+			if (leave === null) throw new Error("update-running");
 			const sent = await deliver(sessionId, text, voice === true);
 			seen?.done(id);
 			return sent;
@@ -124,7 +126,7 @@ export function createWristSender({ ctx, resumeDormantAgent, heldQueue, heldOf, 
 			seen?.release(id);
 			void Promise.resolve(notify({ kind: "failed", title: NOT_SENT_TITLE, body: FAILED_BODY, sid: sessionId, copy: wristCopy("failed") })).catch(() => 0);
 			throw err;
-		}
+		} finally { leave?.(); }
 	};
 	function ended(sessionId, which = "ended") {
 		const body = which === "several" ? SEVERAL_BODY : NOT_SENT_BODY;

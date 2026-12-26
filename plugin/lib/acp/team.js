@@ -20,6 +20,16 @@
  *                      (`readOnlyHint`): Codex asks the phone for each MCP call unless the tool says it is read-only.
  *   team_board_read    the shared task board
  *   team_board_post    add a task or change its status
+ *   team_history_read  T-310: the earlier turns of the session this one took over from (a hand-off, or the parent of
+ *                      a delegated task), whole, a page at a time; the hand-off block names how many it left out
+ *                      (lib/acp/handoff-context.js). Read-only; a session that took over nothing gets an error.
+ *
+ *   notify_phone       T-356 (T-315): a notification on the user's phone, under this agent's name (lib/notify-phone.js has
+ *                      the limits). Not in a read-only session, nor in one an outside connection opened (lib/acp/hub.js).
+ *
+ * T-373, T-375 (lib/acp/briefs.js): a delegated task reaches the sub-session as a four-block brief, and its answer, the
+ * board and the earlier turns reach the asking session with a `[dsh-source]` line saying which session and agent wrote
+ * them; markers an agent writes itself are escaped.
  *
  * Everything is decided here, on the computer: the token names the session (and its depth) and nothing the agent
  * sends can change that. A token dies with its session.
@@ -64,6 +74,10 @@ const TOOLS = [
 				task: { type: "string", description: "what the other agent should do, with all the context it needs" },
 				title: { type: "string", description: "optional short title for the task board" },
 				cwd: { type: "string", description: "optional absolute folder, inside this session's folder" },
+				// T-373: the brief's blocks 2 to 4 (the user's own words go into block 1 by themselves). Left out: empty.
+				confirmed: { type: "string", description: "optional: what the user already confirmed for this task. Leave out what was not said" },
+				constraints: { type: "string", description: "optional: limits the user set (files or folders to keep to, what not to touch, how to check the work). Leave out what was not said" },
+				questions: { type: "string", description: "optional: what is still open and has to be asked. Leave out what was not said" },
 			},
 			required: ["agent", "task"],
 		},
@@ -72,6 +86,18 @@ const TOOLS = [
 		name: "team_wait",
 		description: "dsh-team: wait for the answer of a task you delegated with team_delegate (give its taskId). Returns the answer, or says it is still waiting for the user's approval or still running: then call team_wait again.",
 		inputSchema: { type: "object", properties: { taskId: { type: "string", description: "the taskId team_delegate returned" } }, required: ["taskId"] },
+		annotations: { readOnlyHint: true },
+	},
+	{
+		name: "team_history_read",
+		description: "dsh-team: read the earlier conversation of the session you took over from (handed over, or the session that delegated your task): the user's requests, command results and replies, whole turns, oldest first. Use it when the handed-over context says turns were left out. History, previous turns, earlier context.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				from: { type: "integer", description: "first turn to read, 1-based (default 1)" },
+				limit: { type: "integer", description: "how many turns, at most 10 (default 10)" },
+			},
+		},
 		annotations: { readOnlyHint: true },
 	},
 	{
@@ -95,13 +121,14 @@ const TOOLS = [
 ];
 /** The tools a session at this depth gets: a delegated session (depth 1) cannot delegate (nor wait for a delegation). */
 const DELEGATING = new Set(["team_delegate", "team_wait"]);
-export const toolsFor = (depth) => TOOLS.filter((t) => depth === 0 || !DELEGATING.has(t.name));
+/** [extra]: tools of other parts this session may use too (T-356: `notify_phone`, lib/notify-phone.js). */
+export const toolsFor = (depth, extra = []) => [...TOOLS.filter((t) => depth === 0 || !DELEGATING.has(t.name)), ...extra];
 
 /**
  * One short line after a session's first prompt (Codex hides MCP tools behind `tool_search`). After, not before: an
  * agent names a session after the start of its first message.
  */
-export const hintFor = (depth) => `\n\n[dsh-team] This session has the dsh-team tools (${toolsFor(depth).map((t) => t.name).join(", ")}): the other coding agents on this computer${depth === 0 ? ", to delegate a subtask to" : ""}, and a shared task board.`;
+export const hintFor = (depth, extra = []) => `\n\n[dsh-team] This session has the dsh-team tools (${toolsFor(depth, extra).map((t) => t.name).join(", ")}): the other coding agents on this computer${depth === 0 ? ", to delegate a subtask to" : ""}, and a shared task board${extra.some((t) => t.name === "notify_phone") ? "; notify_phone sends the user a notification" : ""}${extra.some((t) => t.name.startsWith("phone_")) ? "; the phone_* tools act on the user's phone, and the user approves each there" : ""}${extra.some((t) => t.name === "group_read") ? "; group_read reads earlier messages of your 协同 group" : ""}.`;
 /** The hint as it comes back in a replayed user message. */
 export const stripHint = (text) => String(text).replace(/\n*\[dsh-team\] This session has the dsh-team tools[^\n]*\n*$/, "");
 

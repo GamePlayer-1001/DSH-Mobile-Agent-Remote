@@ -20,7 +20,7 @@ const DROP_REQUEST = new Set([
 	"host", "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade",
 	"content-length", "accept-encoding", "x-mobile-token", "cookie", "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
 	"x-forwarded-port", "x-real-ip", "via", "origin", "referer", "sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest", "sec-fetch-user",
-	"x-dsh-relay-peer", "x-dsh-mobile-client-ip",
+	"x-dsh-relay-peer", "x-dsh-mobile-client-ip", "x-dsh-relay-peer-link",
 ]);
 const DROP_RESPONSE = new Set(["connection", "keep-alive", "transfer-encoding", "set-cookie", "proxy-authenticate", "upgrade"]);
 const DENIED = [/^\/api\/qr-config(\/|$)/, /^\/api\/qr\.png(\/|$)/, /^\/api\/relay(\/|$)/, /^\/api\/dev(\/|$)/, /^\/api\/agent-hub(\/|$)/];
@@ -47,7 +47,7 @@ export function checkPath(rawPath, basePath) {
 
 /** `check` 仅供测试：换成「全部放行」来验证第二、三层防护在白名单失守时仍然成立。生产不传。 */
 export function createHttpReplayer({ port, basePath, relayToken, ipToken, peerHeader, ipHeader, maxBodyBytes = 64 * 1024 * 1024, check = checkPath }) {
-	return async function serve(stream, device) {
+	return async function serve(stream, device, link = {}) {
 		// OPEN and cancellation may cross before the scheduled onRequest runs.
 		if (stream.signal.aborted) return;
 		let responded = false;
@@ -75,6 +75,8 @@ export function createHttpReplayer({ port, basePath, relayToken, ipToken, peerHe
 		headers.host = `127.0.0.1:${port()}`;
 		headers[peerHeader] = `${relayToken}|${device.id}`;
 		headers[ipHeader] = `${ipToken}|relay:${device.id}`;
+		// T-242: which link carried it ("direct" = encrypted LAN or P2P), under the same in-memory token (lib/routes/dev-preview.js).
+		headers[`${peerHeader}-link`] = `${relayToken}|${link.direct ? "direct" : "relay"}`;
 		headers.via = "1.1 dsh-relay";
 		headers["accept-encoding"] = "identity"; // 隧道里不需要再压缩；SSE 更不能被压缩缓冲
 

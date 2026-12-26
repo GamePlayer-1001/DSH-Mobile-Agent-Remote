@@ -26,8 +26,37 @@ export const DEFAULT_ENUMERATION_BUDGET_MS = 12_000;
  * 只拿到短码。到点即由 `release()` 退休该 run（若无其它等待者），健康请求随后可重新开始。
  */
 export const DEFAULT_WARM_UP_TITLE_BUDGET_MS = 10_000;
-/** The project's public relays (T-48): Cloudflare first, then the Hong Kong node (relay/hk/). */
+/**
+ * The project's public relays (T-48): Cloudflare and the Hong Kong node (relay/hk/). The order here is the
+ * configured one (lock-screen answers use the first, lib/phone-push.js replyTarget); which one is dialled first is
+ * [relayDialOrder]'s: Hong Kong (D87, T-246).
+ */
 export const DEFAULT_RELAY_URLS = Object.freeze(["wss://dsh.claud.ing", "wss://hk-relay.dsh.claud.ing"]);
+
+/** Our main relay's host; our other nodes are hosts under it (`hk-relay.dsh.claud.ing`). */
+const MAIN_RELAY_HOST = "dsh.claud.ing";
+const hostOf = (url) => {
+	try {
+		return new URL(url).hostname.toLowerCase().replace(/\.+$/, "");
+	} catch {
+		return "";
+	}
+};
+
+/**
+ * T-246 (D87): the order the PC dials its relays in. Our other nodes (Hong Kong) come before the main Cloudflare
+ * relay, which is the fallback; anything else keeps its place relative to the rest. Nothing is dropped.
+ */
+export function relayDialOrder(urls) {
+	const list = [...(urls ?? [])];
+	const rank = (u) => {
+		const h = hostOf(u);
+		if (h.endsWith(`.${MAIN_RELAY_HOST}`)) return 0;
+		if (h === MAIN_RELAY_HOST) return 1;
+		return 2;
+	};
+	return list.map((u, i) => ({ u, i, r: rank(u) })).sort((a, b) => a.r - b.r || a.i - b.i).map((x) => x.u);
+}
 
 /** Where push goes unless the configuration says otherwise (owner decision 2026-12-01): our Worker. */
 export const DEFAULT_PUSH_ENDPOINT = "https://dsh.claud.ing";
@@ -84,6 +113,11 @@ export const Config = z.object({
 	 * 走 stderr 而不是 `ctx.logger.info`：宿主默认把 info 级别日志藏起来，这条信息本来就是给人看的。
 	 */
 	printConnectionInfo: z.boolean().default(true),
+	/**
+	 * T-296: on the first start on this computer (the access token was just generated) with no phone paired,
+	 * open the pairing QR page in the local browser. `false` turns it off; so does `DSH_MOBILE_NO_PAIR_PAGE=1`.
+	 */
+	openPairPage: z.boolean().default(true),
 	/** 登录会话有效期（毫秒），默认 30 天。 */
 	sessionTtlMs: z.number().default(30 * 24 * 3600 * 1000),
 	/**
@@ -110,6 +144,12 @@ export const Config = z.object({
 	 * 置 `false` 则完全不预热，行为与不开启时一致。
 	 */
 	warmUpOnStart: z.boolean().default(true),
+	/**
+	 * T-209 (D88, changes D55): personal secrets on this computer (`~/.ssh`, `~/.aws`, `.env`, `id_*`, `*.pem` ...;
+	 * lib/secret-paths.js) are refused for the phone's file routes, search, preview and transfer. Default on; only
+	 * someone at this computer can turn it off here. The agent's own reads on the computer are not affected.
+	 */
+	protectPersonalSecrets: z.boolean().default(true),
 	/** 启动预热里标题折叠的生命期（毫秒，默认 10 秒，issue #28）；语义见 `DEFAULT_WARM_UP_TITLE_BUDGET_MS`。 */
 	warmUpTitleBudgetMs: z.number().min(0).default(DEFAULT_WARM_UP_TITLE_BUDGET_MS),
 	/**
@@ -179,6 +219,9 @@ export const Config = z.object({
 			// v2.9.0 review(M#7)：port 合法区间 1-65535（0=随机端口会与上报地址错位），host 非空
 			port: z.number().min(1).max(65535).default(3080),
 			host: z.string().min(1).default("0.0.0.0"),
+			// T-208: with host 0.0.0.0, the encrypted LAN path also listens on the global IPv6 addresses (only the
+			// Noise upgrade, never the plaintext bridge) and the phone is told them. false = IPv4 only, as before.
+			ipv6: z.boolean().default(true),
 			// D44 / T-127: no setting for the token in clear from another device any more; it is always refused (403
 			// lan-encrypted-required). An old `plainToken` key in a profile is ignored.
 		})
@@ -199,8 +242,9 @@ export const Config = z.object({
 			enabled: z.boolean().default(true),
 			/**
 			 * 中继地址（必须 wss://；仅本机测试允许回环地址的 ws://），可配多个做备份（最多 4 个）。
-			 * 默认是项目的两台公共中继（T-48）：Cloudflare，加香港节点（给大陆手机用；手机按云端给的顺序并行尝试，
-			 * 云端也能单方面把香港节点从 App 里撤掉）。电脑对每台各保持一条空闲连接，配对二维码里两台都带上。
+			 * 默认是项目的两台公共中继（T-48）：Cloudflare，加香港节点。T-246（D87）：先连香港，Cloudflare 是后备，
+			 * 只在香港满了（4434）或卡住时手机才换过去（云端也能单方面把香港节点从 App 里撤掉）。电脑先连香港，
+			 * 香港就绪（或失败、超时）之后再连 Cloudflare 并一直留着空闲连接：手机随时可能换过去，那时电脑得在那儿。
 			 */
 			urls: z.array(z.string()).default([...DEFAULT_RELAY_URLS]),
 			/** 配对时显示给手机的电脑名称；空则用主机名。 */
@@ -242,6 +286,20 @@ export const Config = z.object({
 	phonePush: z
 		.object({
 			endpoint: z.string(),
+			/** T-314: ring through silent mode (Critical Alerts). Stays off until Apple's entitlement is in the app (D115, D120). */
+			criticalRing: z.boolean(),
+		})
+		.default({}),
+	/**
+	 * T-315: the "push to my phone" address (lib/notify-phone.js): loopback only, with a token. `enabled: false` does
+	 * not open the port; `host` other than 127.0.0.1 / ::1 also answers the network (a warning is logged); `port`
+	 * defaults to 17351 (any free port when taken).
+	 */
+	notifyPhone: z
+		.object({
+			enabled: z.boolean(),
+			host: z.string(),
+			port: z.natural(),
 		})
 		.default({}),
 	/**
@@ -378,6 +436,12 @@ export const Config = z.object({
 			enabled: z.boolean().default(true),
 		})
 		.default({}),
+	/** T-239: deterministic compaction recovery, persisted locally; no model call. Off disables all tracking. */
+	contextRestore: z.object({ enabled: z.boolean().default(true) }).default({}),
+	/** T-342 (D119): the card-format note in sessions started from the phone (the phone's switch overrides it). */
+	cardNote: z.object({ enabled: z.boolean().default(true) }).default({}),
+	/** T-239: cache translations supplied by the phone, locally on the computer. */
+	translationCache: z.object({ enabled: z.boolean().default(true) }).default({}),
 	/**
 	 * Token history (T-135): token use by day, agent and model in `<state dir>/usage-history.json`, for the phone's
 	 * usage page (`GET /api/usage/history`, feature `usage-history`). Off: nothing is recorded or read, the route
@@ -389,11 +453,33 @@ export const Config = z.object({
 		})
 		.default({}),
 	/**
+	 * Session folders (T-192, D81): the user's own folders for this computer's sessions in
+	 * `<state dir>/session-folders.json` (`GET|POST /api/session-folders`, feature `session-folders`). Off: the route
+	 * answers 404, the feature is not listed and the phone groups sessions by project path only.
+	 */
+	sessionFolders: z.object({ enabled: z.boolean().default(true) }).default({}),
+	/**
 	 * Quota per agent (T-134, lib/quota/): `GET /api/quota/agents`, feature `agent-quota`, 20% / 5% pushes. Read
 	 * only through each agent's own official program or documented API (docs/research/quota-sources-2026-12-03.md).
 	 * `codexConnect`: also read Codex through dsh-codex-connect's undocumented route (owner's call; off).
+	 * `magpie` (T-184 option 3, D79): also list magpie's kept readings from its local `GET /v1/magpie/quotas?kept=1`,
+	 * labelled "from magpie" (off; the phone's switch on the usage page, once used, wins over this).
+	 * `accountSwitch` (T-258, D100): "Allow the phone to switch accounts", so the phone may ask Cockpit Tools on this
+	 * computer to switch an agent's account (`POST /api/quota/switch`). Off; only the person at the computer turns it on
+	 * (the phone has no route that changes it).
+	 * `accountDirs` (T-316): an agent's accounts kept as config folders on this computer, [{ agent: "claude-acp" |
+	 * "codex-acp", dir: absolute `CLAUDE_CONFIG_DIR` / `CODEX_HOME`, name? }]. With 2 or more for an agent, each has its
+	 * own quota row and `accountSwitch` may switch between them (lib/quota/account-dirs.js); the phone never sees a path.
 	 */
-	quota: z.object({ enabled: z.boolean().default(true), codexConnect: z.boolean().default(false) }).default({}),
+	quota: z.object({ enabled: z.boolean().default(true), codexConnect: z.boolean().default(false), magpie: z.boolean().default(false), accountSwitch: z.boolean().default(false),
+		accountDirs: z.array(z.object({ agent: z.union([z.const("claude-acp"), z.const("codex-acp")]), dir: z.string(), name: z.string() })).default([]) }).default({}),
+	/**
+	 * Templates synced per computer (T-187, D79, lib/templates-sync.js): the phone's own prompt templates and hidden
+	 * marks in `<state dir>/templates.json` (0600), so another phone paired with this computer sees them. Plain text
+	 * only, never keys or tokens. Off: `/api/templates` answers 404, feature `template-sync` is not listed, and each
+	 * phone keeps its templates to itself.
+	 */
+	templateSync: z.object({ enabled: z.boolean().default(true) }).default({}),
 	/**
 	 * Break reminder (T-15, plan §5.7, D10). After 2 hours of continuous activity from any client
 	 * (a gap of 10 minutes or more starts the count again) the PC sends one reminder: an SSE
@@ -417,6 +503,10 @@ export const Config = z.object({
 	 *   `roundtable`  the team discussion across computers (T-95); off by default.
 	 *   `npmRegistry` an npm mirror for the one-off adapter install of Claude / Codex (empty: npm's own setting).
 	 *   `idleMinutes` an agent process with no turn running ends after this long (its session stays on the computer).
+	 *   `handoffTokens` T-310: how much of the earlier session (request, latest turns, command results) goes with work
+	 *                 handed to another agent, in tokens (about 4 characters each); the rest the agent reads on demand.
+	 *                 T-356: also how much of a team discussion goes to each speaker.
+	 *   `acpV2`       T-313: offer ACP v2 to the agents (v1 is the fallback); off: v2 is a Preview (lib/acp/client.js).
 	 *   `maxProcesses` agent processes the Hub runs at once (sessions and short reads); one more is refused (429).
 	 *   `team`        delegation between agents (T-93): each session gets the `dsh-team` MCP tools; false = none.
 	 *   `maxDelegations` delegated sub-sessions that may run at once.
@@ -427,11 +517,13 @@ export const Config = z.object({
 			roundtable: z.boolean().default(false),
 			npmRegistry: z.string().default(""),
 			idleMinutes: z.number().min(1).max(24 * 60).default(15),
+			handoffTokens: z.number().min(500).max(60_000).default(6000),
+			acpV2: z.boolean().default(false),
 			maxProcesses: z.number().min(1).max(64).default(8),
 			team: z.boolean().default(true),
 			maxDelegations: z.number().min(1).max(16).default(2),
 		})
-		.default({ enabled: false, roundtable: false, npmRegistry: "", idleMinutes: 15, maxProcesses: 8, team: true, maxDelegations: 2 }),
+		.default({ enabled: false, roundtable: false, npmRegistry: "", idleMinutes: 15, handoffTokens: 6000, acpV2: false, maxProcesses: 8, team: true, maxDelegations: 2 }),
 	/**
 	 * Keep the computer awake while a task runs (T-106, plan §5.18): while any session is running,
 	 * and 5 minutes after, the plugin blocks system sleep (the display may still sleep). On unless

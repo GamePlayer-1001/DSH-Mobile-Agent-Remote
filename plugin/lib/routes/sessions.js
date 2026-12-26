@@ -5,169 +5,190 @@
  * routeDeps in lib/index.js). A request that is not one of these sets miss.now and returns NOT_HANDLED, so
  * handleApi goes on (see runRouteGroups in ./route-groups.js).
  */
+import { sideQuestionForks } from "../side-question.js";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { normalizeServerPath, requestAbort } from "../api-helpers.js";
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { rpcError } from "../rpc-adapter.js";
-import { compareSessionsForList } from "../session-list.js";
+import { defaultModelForNewSession } from "../default-model.js";
+import { compareSessionsForList, sessionListSortKey } from "../session-list.js";
+import { answerList, listDeltaOf } from "../list-delta.js"; // T-234 (1)
 import { buildRotation } from "../session-rotation.js";
 import { NOT_HANDLED } from "./route-groups.js";
+import { replyVersionsOf } from "./reply-versions.js"; // T-195
+import { markPhoneSession } from "../card-note.js"; // T-342
+
+/**
+ * The session POST /sessions makes: folder, workspace, preset, model. T-337 (lib/routes/session-import.js) passes
+ * `seed`, the history the new session starts with. Answers `{ sessionId, agentId, preset }`; on a failure it has
+ * answered `res` itself and returns undefined.
+ */
+export async function createSession(deps, res, body, { seed } = {}) {
+	const { apiRpc, applyPermissionPreset, ctx, error, failureDetail } = deps;
+	const agents = ctx.get("agents");
+	if (!agents) return error(res, 503, "agents-unavailable");
+	// 工作目录：对齐 PC 端 session.create 优先级
+	// 请求参数 cwd → 当前 workspace 根 → 活跃会话工作目录 → 进程目录
+	let cwd;
+	try {
+		// v3.1.1(issue #5)：cwd 同样归一化——旧版 App 在 WSL 上把工作区路径拼成 `\home\user`，
+		// 直接进 agents.create 会在 Linux 上取到不存在的目录（建会话失败或 cwd 变脏）。
+		if (typeof body.cwd === "string" && body.cwd !== "") cwd = normalizeServerPath(body.cwd);
+		if (!cwd) {
+			const registry = ctx.get("workspaceRegistry");
+			const workspaces = registry?.list?.();
+			if (workspaces && workspaces.length > 0) cwd = workspaces[0].path;
+		}
+		if (!cwd) {
+			for (const agent of agents.list()) {
+				if (agent.session?.header?.cwd) { cwd = agent.session.header.cwd; break; }
+			}
+		}
+		if (!cwd) cwd = process.cwd();
+	} catch {
+		cwd = process.cwd();
+	}
+	const agentPresets = ctx.get("agentPresets");
+	let preset = typeof body.preset === "string" && body.preset !== "" ? body.preset : undefined;
+	if (preset === undefined && agentPresets) preset = agentPresets.defaultId;
+	if (preset === undefined) return error(res, 400, "invalid-preset", "no preset available");
+	// v3.1.0 修复：对齐 PC 端 session.create 契约（dsh-host-apiproxy composeAgent）——
+	// 预设组装必须经 setup 挂载（presets.mount 装配工具视图/系统提示等），
+	// 否则插件建出的会话缺 skill 工具 → dsh-tool-skill 技能目录永不发布。
+	// P1-3：resolve 失败是硬错误（服务存在但解析异常 = 环境异常），直接拒绝创建；
+	// 仅当服务整体缺失或 mount 不可用（旧版 DSH）时才保留无 setup 的兼容降级。
+	let setup;
+	if (agentPresets) {
+		let composed;
+		try {
+			composed = await agentPresets.resolve(preset);
+		} catch (err) {
+			return error(res, 500, "preset-resolve-failed", err?.message ?? String(err));
+		}
+		if (typeof composed?.id === "string" && composed.id !== "") preset = composed.id;
+		if (typeof agentPresets.mount === "function") {
+			setup = async (agentCtx) => { await agentPresets.mount(agentCtx, composed.id); };
+		} else {
+			ctx.logger.warn("mobile-remote: agentPresets.mount 不可用（旧版 DSH），会话将以无预设组装方式创建");
+		}
+	}
+	// 未指定模型时使用内核部署默认；显式选择必须携带完整模型身份。
+	const explicitModel = body.model !== undefined || body.provider !== undefined;
+	if (explicitModel && (typeof body.provider !== "string" || !body.provider || typeof body.model !== "string" || !body.model)) {
+		return error(res, 400, "bad-request", "provider and model required together");
+	}
+	if (body.reasoningEffort !== undefined && (typeof body.reasoningEffort !== "string" || !body.reasoningEffort)) {
+		return error(res, 400, "bad-request", "invalid reasoningEffort");
+	}
+	let selected = explicitModel ? { provider: body.provider, model: body.model } : undefined;
+	if (!selected) {
+		// 2026-12-13: an absent catalog endpoint no longer fails every new chat (lib/default-model.js).
+		const found = await defaultModelForNewSession({ apiRpc, agents });
+		if (found.unavailable) return error(res, 503, "model-catalog-unavailable", "DSH 暂时给不出模型列表，请在新建时选一个模型或稍后再试");
+		if (found.error) return error(res, ...rpcError(found.error, "model-catalog-unavailable"));
+		if (found.fallback) ctx.logger.warn?.("mobile-remote: 模型目录不可用，新会话沿用已打开会话的模型");
+		selected = found.selected;
+	}
+	if (!selected?.provider || !selected?.model) return error(res, 400, "no-model-available", "当前部署未配置默认模型，无法创建会话");
+	// v3.2.3（issue #50）：建会话前先确认 cwd 有归属工作区。
+	// 内核工作区实体（WorkspaceEntity.attachSession）要求会话 header.cwd 与工作区根**完全相等**，
+	// 而 App 的目录选择器可以选到任意目录（含新建文件夹）。cwd 不属于任何已注册工作区时，
+	// 该会话就成了"孤儿"：本次 attach 静默失败，下次 dsh 启动 bootstrap 再 attach 会抛错
+	// → 整个进程 fatal load failure（实测可让 web/SSH/IM 全部入口一起下线，反代侧 502）。
+	// 因此：已注册则复用，未注册则注册成新工作区，并把 cwd 归一为工作区规范路径。
+	let sessionWorkspace = null;
+	const workspaceRegistry = ctx.get("workspaceRegistry");
+	if (workspaceRegistry && cwd) {
+		let exact = null;
+		try {
+			exact = (await workspaceRegistry.resolveByPath?.(cwd)) ?? null;
+		} catch {
+			exact = null; // 路径不可解析（不存在/非目录）→ 交给下面的 create 给出明确错误
+		}
+		if (!exact && typeof workspaceRegistry.create === "function") {
+			try {
+				exact = await workspaceRegistry.create(cwd);
+			} catch {
+				return error(res, 400, "cwd-not-a-directory", `工作目录不可用：${cwd}`);
+			}
+		}
+		if (exact?.path) {
+			// realpath 归一后的工作区路径才是 attach 能匹配的 cwd（符号链接/大小写差异会再次失配）
+			sessionWorkspace = exact;
+			cwd = exact.path;
+		} else if (typeof workspaceRegistry.create !== "function") {
+			// 旧宿主未暴露 create：保留原「逐级向上找最近已注册工作区」的尽力而为路径
+			// （不改写 cwd，attach 仍可能被内核拒绝，但至少不阻断建会话）
+			const sepChar = cwd.includes("\\") ? "\\" : "/";
+			let p = cwd;
+			while (p.includes(sepChar)) {
+				p = p.slice(0, p.lastIndexOf(sepChar));
+				if (!p || p.length <= 2) break; // 到盘符根为止
+				try {
+					sessionWorkspace = (await workspaceRegistry.resolveByPath?.(p)) ?? null;
+					if (sessionWorkspace) break;
+				} catch {
+					break;
+				}
+			}
+		}
+	}
+	const sessionId = randomUUID();
+	// v2.7.2 review：danger-full-access 确认校验必须在建会话之前（否则失败留下孤儿会话）
+	if (typeof body.permissionPreset === "string" && body.permissionPreset === "danger-full-access" && body.confirmDanger !== true) {
+		return error(res, 400, "risk-confirmation-required", "选择完全访问需显式确认风险");
+	}
+	try {
+		const handle = await agents.create({
+			sessionId,
+			meta: { cwd, agentPreset: preset },
+			agentOptions: { provider: selected.provider, model: selected.model },
+			...(setup !== undefined ? { setup } : {}),
+			...(seed !== undefined ? { seed } : {}),
+		});
+		try {
+			const effort = body.reasoningEffort ?? (explicitModel ? undefined : selected.reasoningEffort);
+			await apiRpc("session.selectModel", {
+				sessionId, provider: selected.provider, model: selected.model,
+				...(effort === undefined ? {} : { reasoningEffort: effort }),
+			});
+			if (typeof body.permissionPreset === "string") applyPermissionPreset(handle.agent.session, body.permissionPreset);
+		} catch (err) {
+			try { await handle?.dispose?.(); } catch { /* 保留原始配置错误 */ }
+			return error(res, ...rpcError(err, "session-configuration-failed"));
+		}
+		// 归属工作区：建会话前已解析/注册（见上方 v3.2.3 说明），这里只做 attach。
+		// v3.2.3（issue #50）：原实现是 `workspace?.attachSession(sessionId)` 且未 await——
+		// 未注册 cwd 走到"向上找祖先工作区"分支时必然抛错，既逃过 try/catch 又留下孤儿会话。
+		if (sessionWorkspace) {
+			try {
+				await sessionWorkspace.attachSession(sessionId);
+			} catch (err) {
+				ctx.logger.warn?.(`mobile-remote: 会话 ${sessionId} 未能附着到工作区 ${sessionWorkspace.path}：${err?.message ?? err}`);
+			}
+		}
+		markPhoneSession(sessionId); // T-342: its turns get the card-format note (lib/card-note.js)
+		return { sessionId, agentId: handle.agent.id, preset };
+	} catch (err) {
+		return error(res, 500, "session-create-failed", failureDetail(err)); // v3.1.5 S7：详情脱敏
+	}
+}
 
 export async function handleSessionsRoutes(deps, req, res, url, rest, method, miss) {
 	const {
 		activityMap, apiRpc, applyPermissionPreset, coreArchivedIds, corpusIds, ctx, enumerateSessionsShared, error,
 		failureDetail, loadDormantSession, messageTimeMap, readJson, remainingTitleBudgetMs, resolveSessionTitles,
 		scheduleMessageBackfill, sessionTitleOf, shortSessionId, touchActivity, unarchiveCore,
+		// T-386: an older or test host-deps object without these falls back to the short id.
+		untitledSessionTitle = (id) => shortSessionId(id), wantsFirstLine = () => false,
 	} = deps;
 	if (rest === "/sessions" && method === "POST") {
 		// 新建会话（移动端 v2）
 		const body = await readJson(req, res);
 		if (body === undefined) return;
-		const agents = ctx.get("agents");
-		if (!agents) return error(res, 503, "agents-unavailable");
-		// 工作目录：对齐 PC 端 session.create 优先级
-		// 请求参数 cwd → 当前 workspace 根 → 活跃会话工作目录 → 进程目录
-		let cwd;
-		try {
-			// v3.1.1(issue #5)：cwd 同样归一化——旧版 App 在 WSL 上把工作区路径拼成 `\home\user`，
-			// 直接进 agents.create 会在 Linux 上取到不存在的目录（建会话失败或 cwd 变脏）。
-			if (typeof body.cwd === "string" && body.cwd !== "") cwd = normalizeServerPath(body.cwd);
-			if (!cwd) {
-				const registry = ctx.get("workspaceRegistry");
-				const workspaces = registry?.list?.();
-				if (workspaces && workspaces.length > 0) cwd = workspaces[0].path;
-			}
-			if (!cwd) {
-				for (const agent of agents.list()) {
-					if (agent.session?.header?.cwd) { cwd = agent.session.header.cwd; break; }
-				}
-			}
-			if (!cwd) cwd = process.cwd();
-		} catch {
-			cwd = process.cwd();
-		}
-		const agentPresets = ctx.get("agentPresets");
-		let preset = typeof body.preset === "string" && body.preset !== "" ? body.preset : undefined;
-		if (preset === undefined && agentPresets) preset = agentPresets.defaultId;
-		if (preset === undefined) return error(res, 400, "invalid-preset", "no preset available");
-		// v3.1.0 修复：对齐 PC 端 session.create 契约（dsh-host-apiproxy composeAgent）——
-		// 预设组装必须经 setup 挂载（presets.mount 装配工具视图/系统提示等），
-		// 否则插件建出的会话缺 skill 工具 → dsh-tool-skill 技能目录永不发布。
-		// P1-3：resolve 失败是硬错误（服务存在但解析异常 = 环境异常），直接拒绝创建；
-		// 仅当服务整体缺失或 mount 不可用（旧版 DSH）时才保留无 setup 的兼容降级。
-		let setup;
-		if (agentPresets) {
-			let composed;
-			try {
-				composed = await agentPresets.resolve(preset);
-			} catch (err) {
-				return error(res, 500, "preset-resolve-failed", err?.message ?? String(err));
-			}
-			if (typeof composed?.id === "string" && composed.id !== "") preset = composed.id;
-			if (typeof agentPresets.mount === "function") {
-				setup = async (agentCtx) => { await agentPresets.mount(agentCtx, composed.id); };
-			} else {
-				ctx.logger.warn("mobile-remote: agentPresets.mount 不可用（旧版 DSH），会话将以无预设组装方式创建");
-			}
-		}
-		// 未指定模型时使用内核部署默认；显式选择必须携带完整模型身份。
-		const explicitModel = body.model !== undefined || body.provider !== undefined;
-		if (explicitModel && (typeof body.provider !== "string" || !body.provider || typeof body.model !== "string" || !body.model)) {
-			return error(res, 400, "bad-request", "provider and model required together");
-		}
-		if (body.reasoningEffort !== undefined && (typeof body.reasoningEffort !== "string" || !body.reasoningEffort)) {
-			return error(res, 400, "bad-request", "invalid reasoningEffort");
-		}
-		let selected = explicitModel ? { provider: body.provider, model: body.model } : undefined;
-		if (!selected) {
-			try {
-				selected = (await apiRpc("session.models", {}))?.default;
-			} catch (err) {
-				return error(res, ...rpcError(err, "model-catalog-unavailable"));
-			}
-		}
-		if (!selected?.provider || !selected?.model) return error(res, 400, "no-model-available", "当前部署未配置默认模型，无法创建会话");
-		// v3.2.3（issue #50）：建会话前先确认 cwd 有归属工作区。
-		// 内核工作区实体（WorkspaceEntity.attachSession）要求会话 header.cwd 与工作区根**完全相等**，
-		// 而 App 的目录选择器可以选到任意目录（含新建文件夹）。cwd 不属于任何已注册工作区时，
-		// 该会话就成了"孤儿"：本次 attach 静默失败，下次 dsh 启动 bootstrap 再 attach 会抛错
-		// → 整个进程 fatal load failure（实测可让 web/SSH/IM 全部入口一起下线，反代侧 502）。
-		// 因此：已注册则复用，未注册则注册成新工作区，并把 cwd 归一为工作区规范路径。
-		let sessionWorkspace = null;
-		const workspaceRegistry = ctx.get("workspaceRegistry");
-		if (workspaceRegistry && cwd) {
-			let exact = null;
-			try {
-				exact = (await workspaceRegistry.resolveByPath?.(cwd)) ?? null;
-			} catch {
-				exact = null; // 路径不可解析（不存在/非目录）→ 交给下面的 create 给出明确错误
-			}
-			if (!exact && typeof workspaceRegistry.create === "function") {
-				try {
-					exact = await workspaceRegistry.create(cwd);
-				} catch {
-					return error(res, 400, "cwd-not-a-directory", `工作目录不可用：${cwd}`);
-				}
-			}
-			if (exact?.path) {
-				// realpath 归一后的工作区路径才是 attach 能匹配的 cwd（符号链接/大小写差异会再次失配）
-				sessionWorkspace = exact;
-				cwd = exact.path;
-			} else if (typeof workspaceRegistry.create !== "function") {
-				// 旧宿主未暴露 create：保留原「逐级向上找最近已注册工作区」的尽力而为路径
-				// （不改写 cwd，attach 仍可能被内核拒绝，但至少不阻断建会话）
-				const sepChar = cwd.includes("\\") ? "\\" : "/";
-				let p = cwd;
-				while (p.includes(sepChar)) {
-					p = p.slice(0, p.lastIndexOf(sepChar));
-					if (!p || p.length <= 2) break; // 到盘符根为止
-					try {
-						sessionWorkspace = (await workspaceRegistry.resolveByPath?.(p)) ?? null;
-						if (sessionWorkspace) break;
-					} catch {
-						break;
-					}
-				}
-			}
-		}
-		const sessionId = randomUUID();
-		// v2.7.2 review：danger-full-access 确认校验必须在建会话之前（否则失败留下孤儿会话）
-		if (typeof body.permissionPreset === "string" && body.permissionPreset === "danger-full-access" && body.confirmDanger !== true) {
-			return error(res, 400, "risk-confirmation-required", "选择完全访问需显式确认风险");
-		}
-		try {
-			const handle = await agents.create({
-				sessionId,
-				meta: { cwd, agentPreset: preset },
-				agentOptions: { provider: selected.provider, model: selected.model },
-				...(setup !== undefined ? { setup } : {}),
-			});
-			try {
-				const effort = body.reasoningEffort ?? (explicitModel ? undefined : selected.reasoningEffort);
-				await apiRpc("session.selectModel", {
-					sessionId, provider: selected.provider, model: selected.model,
-					...(effort === undefined ? {} : { reasoningEffort: effort }),
-				});
-				if (typeof body.permissionPreset === "string") applyPermissionPreset(handle.agent.session, body.permissionPreset);
-			} catch (err) {
-				try { await handle?.dispose?.(); } catch { /* 保留原始配置错误 */ }
-				return error(res, ...rpcError(err, "session-configuration-failed"));
-			}
-			// 归属工作区：建会话前已解析/注册（见上方 v3.2.3 说明），这里只做 attach。
-			// v3.2.3（issue #50）：原实现是 `workspace?.attachSession(sessionId)` 且未 await——
-			// 未注册 cwd 走到"向上找祖先工作区"分支时必然抛错，既逃过 try/catch 又留下孤儿会话。
-			if (sessionWorkspace) {
-				try {
-					await sessionWorkspace.attachSession(sessionId);
-				} catch (err) {
-					ctx.logger.warn?.(`mobile-remote: 会话 ${sessionId} 未能附着到工作区 ${sessionWorkspace.path}：${err?.message ?? err}`);
-				}
-			}
-			sendJson(res, 200, { ok: true, sessionId, agentId: handle.agent.id, preset });
-		} catch (err) {
-			return error(res, 500, "session-create-failed", failureDetail(err)); // v3.1.5 S7：详情脱敏
-		}
+		const made = await createSession(deps, res, body);
+		if (made) sendJson(res, 200, { ok: true, ...made });
 		return;
 	}
 
@@ -261,7 +282,8 @@ export async function handleSessionsRoutes(deps, req, res, url, rest, method, mi
 			for (const r of records) {
 				const live = sessions.get(r.header.id);
 				// Phase 0(S8)：标题统一收敛——live 用会话标题、归档用快照标题，均兜底短码
-				const title = (live ? sessionTitleOf(live) : titleMap.get(r.header.id)) ?? shortSessionId(r.header.id);
+				// T-386: untitled → the first message, then the short id.
+				const title = (live ? sessionTitleOf(live) : titleMap.get(r.header.id)) ?? untitledSessionTitle(r.header.id, live);
 				// v3.1.6（issue #14 / ADR 0013）：子代理来源与派生父会话由内核会话头透出。
 				// 只认 origin === "subagent" 判子代理；parentSession 仅为将来折叠预留
 				// （用户主动 fork 的会话只有 parentSession 而没有 origin，拿它判定会误伤）。
@@ -291,7 +313,7 @@ export async function handleSessionsRoutes(deps, req, res, url, rest, method, mi
 					cwd: h?.cwd,
 					live: true,
 					// Phase 0(S8)：与 records 分支同款兜底短码，标题永不裸 null
-					title: sessionTitleOf(session) ?? shortSessionId(session?.id ?? ""),
+					title: sessionTitleOf(session) ?? untitledSessionTitle(session?.id ?? "", session), // T-386
 					archived: archived.has(session?.id),
 					lastActivity: activityMap.get(session?.id) ?? null,
 					lastMessageAt: messageTimeMap.get(session?.id) ?? null,
@@ -304,13 +326,32 @@ export async function handleSessionsRoutes(deps, req, res, url, rest, method, mi
 		}
 		// v3.1.6（issue #14 / ADR 0013）：按最新消息时间倒序（缺失回退 lastActivity，
 		// 再回退 createdAt），等值以 id 为次级键。旧版 App 仍读 lastActivity，语义未变。
-		list.sort(compareSessionsForList);
+		// T-195: with the whole corpus in hand, versions whose sessions are gone are forgotten; an app that asks with
+		// `versions=1` gets one row per chat (forks folded into it). Older apps see every fork, as before.
+		let rows = list;
+		try {
+			const versions = replyVersionsOf(deps);
+			if (records) versions.prune(corpusIds);
+			if (url.searchParams.get("versions") === "1") rows = versions.foldList(list);
+		} catch (err) {
+			ctx.logger?.warn?.(`mobile-remote: reply versions skipped in the list: ${err?.message ?? err}`);
+		}
+		rows.sort(compareSessionsForList);
 		// 客户端在扫描期间已经走了：不再回填（回填是给后续请求用的后台工作，但此刻
 		// 连响应都写不出去，没必要再排）也不再写响应。
 		if (signal.aborted) return;
 		// 缺少 lastMessageAt 的会话排入异步回填（并发 ≤4，不阻塞本次响应）
-		scheduleMessageBackfill(list.filter((row) => row.lastMessageAt === null).map((row) => row.id));
-		sendJson(res, 200, { ok: true, sessions: list });
+		// T-386: and dormant sessions still listed under their id, for their first message.
+		scheduleMessageBackfill(list.filter((row) => row.lastMessageAt === null || wantsFirstLine(row.id)).map((row) => row.id));
+		// T-212: temporary side-question forks are not listed (lib/side-question.js).
+		const forks = sideQuestionForks();
+		const shown = forks.size ? rows.filter((row) => !forks.has(row.id)) : rows;
+		// T-234 (1) / T-225: `since` = only what changed after the phone's version; `limit` / `after` = one page of
+		// the whole list (lib/list-delta.js). Without them the whole list, as before, plus the version (`list`).
+		const p = url.searchParams;
+		const view = p.get("versions") === "1" ? "sessions:folded" : "sessions";
+		const out = answerList(listDeltaOf(deps, view), shown, { since: p.get("since"), limit: p.get("limit"), after: p.get("after"), keyOf: sessionListSortKey });
+		sendJson(res, 200, { ok: true, sessions: out.items, list: out.list, ...(out.delta ? { delta: true, removed: out.removed } : {}) });
 		return;
 	}
 
@@ -334,11 +375,22 @@ export async function handleSessionsRoutes(deps, req, res, url, rest, method, mi
 		const body = await readJson(req, res);
 		if (body === undefined) return;
 		if (typeof body?.sessionId !== "string" || body.sessionId === "") return error(res, 400, "missing-sessionId");
+		// T-195: a chat's versions are archived and restored together, whichever of them is named (no session is
+		// ever deleted, D51). The named one goes first, so an error there leaves everything as it was.
+		let members = [body.sessionId];
 		try {
-			if (archive) {
-				await apiRpc("workspace.archiveSession", { sessionId: body.sessionId });
-			} else {
-				await unarchiveCore(body.sessionId);
+			members = replyVersionsOf(deps).chatMembers(body.sessionId);
+		} catch { /* no versions store: just the one session */ }
+		const ordered = [body.sessionId, ...members.filter((m) => m !== body.sessionId)];
+		try {
+			for (const [i, sessionId] of ordered.entries()) {
+				try {
+					if (archive) await apiRpc("workspace.archiveSession", { sessionId });
+					else await unarchiveCore(sessionId);
+				} catch (err) {
+					if (i === 0) throw err;
+					ctx.logger?.warn?.(`mobile-remote: version ${shortSessionId(sessionId)} not ${archive ? "archived" : "restored"}: ${err?.message ?? err}`);
+				}
 			}
 		} catch (err) {
 			return error(res, ...rpcError(err, "archive-failed"));

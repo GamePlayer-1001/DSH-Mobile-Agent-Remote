@@ -1,8 +1,11 @@
 /**
  * Host plugin management from the phone (plan appendix D #13): read the installed plugins and bundles, switch
- * them on or off, read and change simple plugin settings. NEVER install, update or remove a package from the
- * phone: installing runs third-party code in-process on the computer, outside the workspace sandbox, so a stolen
- * phone or a leaked pairing must not be able to do it. There is no route for it here, on purpose.
+ * them on or off, read and change simple plugin settings, switch every third-party plugin off at once and undo
+ * that (T-338, lib/host-plugins-bulk.js), and browse the plugin market and install from it (T-339,
+ * lib/host-plugin-market.js). Installing was refused here until D118/D120: it runs third-party code in-process on
+ * the computer, outside the workspace sandbox, so it is allowed only under T-189's rules (paired phone over an
+ * encrypted path, unlock, a confirmation naming the version and publisher); see the threat notes in
+ * host-plugin-market.js. Removal stays on the computer.
  *
  * What the host exposes (checked 2026-11-25 on 0.2.2-rc.5 and 0.2.3-alpha.2, both in dsh-base):
  *   ctx.pluginManager (@deepseek-ai/dsh-plugin-manager)
@@ -34,8 +37,13 @@
  *   POST  /host-plugins/toggle   { kind: 'plugin'|'bundle', id, enabled, confirm: true } → { ok, result }
  *   GET   /host-plugins/config?entryId=         { ok, entryId, fields: [{ key, type, value?, masked, editable }] }
  *   PATCH /host-plugins/config   { entryId, set: { key: value }, confirm: true } → { ok, fields }
+ *   /host-plugins/bulk-off…                     lib/host-plugins-bulk.js (T-338)
+ *   /host-plugins/bulk-off/restart…             lib/host-plugins-restart.js (T-403): restart DSH from the phone
+ *   /host-plugins/market…                       lib/host-plugin-market.js (T-339); `market` in the list says it is there
  *   503 plugin-manager-unavailable / config-editor-unavailable when the host lacks the service.
  */
+import { createBulkOff } from "./host-plugins-bulk.js";
+import { RestartError } from "./host-plugins-restart.js";
 import { readBody, sendError, sendJson } from "./http-util.js";
 
 /** Feature name in /bootstrap `features` (the app's PluginFeature.hostPlugins). */
@@ -110,10 +118,12 @@ const text = (t) => {
 /**
  * @param {{
  *   manager: () => any, configEditor: () => any, selfEntryId?: () => string|undefined,
- *   writeAllowed: (req) => boolean, logger?: any,
+ *   writeAllowed: (req) => boolean, logger?: any, stateDir?: string,
+ *   market?: { handle: (req, res, rest, method, url) => Promise<boolean>, available: () => boolean },
+ *   restart?: ReturnType<typeof import("./host-plugins-restart.js").createBulkRestart>,
  * }} deps
  */
-export function createHostPluginRoutes({ manager, configEditor, selfEntryId, writeAllowed, logger }) {
+export function createHostPluginRoutes({ manager, configEditor, selfEntryId, writeAllowed, logger, stateDir, market, restart }) {
 	const get = (fn) => {
 		try { return fn?.(); } catch { return undefined; }
 	};
@@ -181,6 +191,11 @@ export function createHostPluginRoutes({ manager, configEditor, selfEntryId, wri
 		error: r?.error ? { code: String(r.error.code ?? "operation-error"), diagnostic: typeof r.error.diagnostic === "string" ? r.error.diagnostic.slice(0, 500) : null } : null,
 		warnings: Array.isArray(r?.warnings) ? r.warnings.filter((w) => typeof w === "string").slice(0, 10) : [],
 	});
+	const bulk = createBulkOff({ manager: () => mgr(), isSelf, stateDir, logger });
+	const bulkAnswer = (res, out) => {
+		if (out.changed) { sendJson(res, 409, { ok: false, error: "list-changed", candidates: out.changed }); return; }
+		sendJson(res, 200, { ok: true, record: out.record ?? null, restartRequired: out.restartRequired === true, nothing: out.nothing === true });
+	};
 	const findConfigRow = (ed, entryId) => {
 		const rows = ed.configuration();
 		return (Array.isArray(rows) ? rows : []).find((r) => r?.entry?.id === entryId);
@@ -202,7 +217,8 @@ export function createHostPluginRoutes({ manager, configEditor, selfEntryId, wri
 						logger?.debug?.(`mobile-remote: listBundles: ${err?.message ?? err}`);
 					}
 				}
-				sendJson(res, 200, { ok: true, plugins, bundles, configurable: editor() !== undefined });
+				const marketOn = (() => { try { return market?.available() === true; } catch { return false; } })();
+				sendJson(res, 200, { ok: true, plugins, bundles, configurable: editor() !== undefined, bulkOff: true, market: marketOn });
 				return true;
 			}
 			if (rest === "/host-plugins/toggle") {
@@ -222,7 +238,9 @@ export function createHostPluginRoutes({ manager, configEditor, selfEntryId, wri
 					if (!row) { sendError(res, 404, "unknown-plugin"); return true; }
 					if (isSelf(row)) { sendError(res, 403, "this-plugin", "the phone cannot switch off the plugin it talks through"); return true; }
 					if (row.readOnlyReason) { sendError(res, 403, row.readOnlyReason); return true; }
-					sendJson(res, 200, { ok: true, result: resultView(await m.setPluginEnabled(id, enabled)) });
+					const result = resultView(await m.setPluginEnabled(id, enabled));
+					if (result.application !== "failed") bulk.forget("plugin", id);
+					sendJson(res, 200, { ok: true, result });
 					return true;
 				}
 				if (typeof m.listBundles !== "function" || typeof m.setBundleEnabled !== "function") { sendError(res, 503, "plugin-manager-unavailable"); return true; }
@@ -231,7 +249,63 @@ export function createHostPluginRoutes({ manager, configEditor, selfEntryId, wri
 				if (isSelf(bundle)) { sendError(res, 403, "this-plugin", "the phone cannot switch off the plugin it talks through"); return true; }
 				if (bundle.readOnlyReason) { sendError(res, 403, bundle.readOnlyReason); return true; }
 				if (enabled && bundle.availability === "missing") { sendError(res, 403, "not-installed", "installing is done on the computer"); return true; }
-				sendJson(res, 200, { ok: true, result: resultView(await m.setBundleEnabled(id, enabled)) });
+				const result = resultView(await m.setBundleEnabled(id, enabled));
+				if (result.application !== "failed") bulk.forget("bundle", id);
+				sendJson(res, 200, { ok: true, result });
+				return true;
+			}
+			if (rest === "/host-plugins/bulk-off/restart" || rest === "/host-plugins/bulk-off/restart/cancel") {
+				// T-403: restart DSH after a bulk change, only when the user taps it (lib/host-plugins-restart.js).
+				if (!restart) { sendError(res, 503, "restart-unavailable"); return true; }
+				if (rest === "/host-plugins/bulk-off/restart" && (method === "GET" || method === "HEAD")) {
+					sendJson(res, 200, { ok: true, ...restart.view(req) });
+					return true;
+				}
+				if (method !== "POST") { sendError(res, 405, "method-not-allowed"); return true; }
+				const body = await readJsonBody(req, res);
+				if (body === undefined) return true;
+				if (refuseWrite(req, res, body)) return true;
+				if (rest.endsWith("/cancel")) { sendJson(res, 200, { ok: true, status: restart.cancel() }); return true; }
+				try {
+					sendJson(res, 202, { ok: true, restart: restart.start(req) });
+				} catch (err) {
+					if (err instanceof RestartError) sendError(res, err.status, err.code);
+					else throw err;
+				}
+				return true;
+			}
+			if (rest === "/host-plugins/bulk-off" || rest.startsWith("/host-plugins/bulk-off/")) {
+				if (!mgr()) { sendError(res, 503, "plugin-manager-unavailable"); return true; }
+				if (rest === "/host-plugins/bulk-off" && (method === "GET" || method === "HEAD")) {
+					sendJson(res, 200, { ok: true, ...(await bulk.preview()), ...(restart ? restart.view(req) : { canRestart: "restart-unavailable", restart: null }) });
+					return true;
+				}
+				if (method !== "POST") { sendError(res, 405, "method-not-allowed"); return true; }
+				const m = mgr();
+				if (typeof m.listBundles !== "function" || typeof m.setBundleEnabled !== "function" || typeof m.setPluginEnabled !== "function") { sendError(res, 503, "plugin-manager-unavailable"); return true; }
+				const body = await readJsonBody(req, res);
+				if (body === undefined) return true;
+				if (refuseWrite(req, res, body)) return true;
+				try {
+					if (rest === "/host-plugins/bulk-off") {
+						const ids = body.ids;
+						if (!Array.isArray(ids) || ids.length > 200 || ids.some((k) => typeof k !== "string" || k.length > 220)) {
+							sendError(res, 400, "bad-request", "ids: the list the phone confirmed");
+							return true;
+						}
+						bulkAnswer(res, await bulk.switchOff(ids));
+					} else if (rest === "/host-plugins/bulk-off/retry") bulkAnswer(res, await bulk.retry());
+					else if (rest === "/host-plugins/bulk-off/undo") bulkAnswer(res, await bulk.undo());
+					else sendError(res, 404, "not-found");
+				} catch (err) {
+					if (err?.status === 409) sendError(res, 409, "bulk-running");
+					else throw err;
+				}
+				return true;
+			}
+			if (rest === "/host-plugins/market" || rest.startsWith("/host-plugins/market/")) {
+				if (!market) sendError(res, 503, "plugin-market-unavailable");
+				else await market.handle(req, res, rest, method, url);
 				return true;
 			}
 			if (rest === "/host-plugins/config") {
