@@ -94,8 +94,8 @@ export function createStreamLog({
 	/**
 	 * What to tell and send a stream that connects with `cursorValue` (the header value): `stream` goes into its
 	 * hello frame (this log's epoch, its current number, whether it resumed), `frames` are the texts it missed, in
-	 * order. More than `maxReplayBytes` of them is not resumed: one write that size would trip the broadcast's
-	 * backpressure guard (256 KB) and the phone would reconnect again; a full reload is cheaper.
+	 * order. Keep the existing replay budget in string units. The actual UTF-8 writes and pending cards can
+	 * exceed that estimate, so the SSE backpressure guard checks the response's queued bytes separately.
 	 */
 	function resume(cursorValue, res) {
 		trim();
