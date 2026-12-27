@@ -8,6 +8,7 @@
 import { readdir } from "node:fs/promises";
 import { capabilityState, hostPeerSource, jobsNeedsSessionId, readSettingsSectionStrict } from "../host-compat.js";
 import { requireGet, sendJson } from "../http-util.js";
+import { permissionCatalog } from "../session-permissions.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 export async function handleDiagnosticsRoutes(deps, req, res, url, rest, method, miss) {
@@ -138,11 +139,8 @@ export async function handleDiagnosticsRoutes(deps, req, res, url, rest, method,
 			// T-51：插件只用网关的公开契约（invoke / stream / wireStream.open）
 			"gateway.wireStream": capabilityState(gatewaySvc, (s) => typeof s.invoke === "function" && typeof s.stream === "function" && typeof s.wireStream?.open === "function"),
 			"permissionPresets.apply": capabilityState(presetsSvc, (s) => Array.isArray(s.names) && typeof s.apply === "function"),
-			// 评审 WARNING 5：目录读取实际依赖的是私有 `presets`（见 /catalog 的 presetSpecs），
-			// 与上面的 names/apply 是**不同**的成员。只探 names/apply 会出现：presets 缺失 →
-			// 目录静默退化成"只有内置 read-only"，而诊断六项全绿、用户无法归因。
-			// 故按**目录读取同一判据**单独探一项，把该降级显式报出。
-			"permissionPresets.catalog": capabilityState(presetsSvc, (s) => s.presets !== null && typeof s.presets === "object"),
+			// Match /catalog on both live-catalog and legacy table hosts.
+			"permissionPresets.catalog": capabilityState(presetsSvc, (s) => !!permissionCatalog(s)),
 			"workspaceRegistry.stateWrite": capabilityState(workspaceSvc, (s) => typeof s.enqueueOperation === "function" && typeof s.requireState === "function" && typeof s.setState === "function"),
 			// issue #34：上一项只探"开流方法在不在"。0.2.1 方法都在，但进程内调用还必须有活 Peer
 			// （网关不再兜底）——只探存在性会把「开流必失败」报成绿灯，正是 ADR 0017 要防的

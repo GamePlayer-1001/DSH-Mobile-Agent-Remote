@@ -12,6 +12,7 @@ import { normalizeServerPath, requestAbort } from "../api-helpers.js";
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { rpcError } from "../rpc-adapter.js";
 import { defaultModelForNewSession } from "../default-model.js";
+import { autoAvailable, autoUnavailable, autoChanged, autoIsCurrent, selectPermission } from "../session-permissions.js";
 import { compareSessionsForList, sessionListSortKey } from "../session-list.js";
 import { answerList, listDeltaOf } from "../list-delta.js"; // T-234 (1)
 import { buildRotation } from "../session-rotation.js";
@@ -25,7 +26,8 @@ import { markPhoneSession } from "../card-note.js"; // T-342
  * answered `res` itself and returns undefined.
  */
 export async function createSession(deps, res, body, { seed } = {}) {
-	const { apiRpc, applyPermissionPreset, ctx, error, failureDetail } = deps;
+	const { apiRpc, ctx, error, failureDetail } = deps;
+	if (body.permissionPreset === "auto" && !autoAvailable(ctx)) return error(res, 409, "auto-unavailable", autoUnavailable);
 	const agents = ctx.get("agents");
 	if (!agents) return error(res, 503, "agents-unavailable");
 	// 工作目录：对齐 PC 端 session.create 优先级
@@ -153,7 +155,7 @@ export async function createSession(deps, res, body, { seed } = {}) {
 				sessionId, provider: selected.provider, model: selected.model,
 				...(effort === undefined ? {} : { reasoningEffort: effort }),
 			});
-			if (typeof body.permissionPreset === "string") applyPermissionPreset(handle.agent.session, body.permissionPreset);
+			if (typeof body.permissionPreset === "string") await selectPermission(deps, handle.agent.session, body.permissionPreset);
 		} catch (err) {
 			try { await handle?.dispose?.(); } catch { /* 保留原始配置错误 */ }
 			return error(res, ...rpcError(err, "session-configuration-failed"));
@@ -169,6 +171,11 @@ export async function createSession(deps, res, body, { seed } = {}) {
 			}
 		}
 		markPhoneSession(sessionId); // T-342: its turns get the card-format note (lib/card-note.js)
+		// Another client may already be using this session. Report its ID instead
+		// of disposing it or letting the phone treat a changed mode as success.
+		if (body.permissionPreset === "auto" && !autoIsCurrent(ctx, sessionId)) {
+			return sendJson(res, 409, { error: "auto-changed", sessionId, detail: `会话已创建，请勿重复新建。${autoChanged}` });
+		}
 		return { sessionId, agentId: handle.agent.id, preset };
 	} catch (err) {
 		return error(res, 500, "session-create-failed", failureDetail(err)); // v3.1.5 S7：详情脱敏
@@ -177,7 +184,7 @@ export async function createSession(deps, res, body, { seed } = {}) {
 
 export async function handleSessionsRoutes(deps, req, res, url, rest, method, miss) {
 	const {
-		activityMap, apiRpc, applyPermissionPreset, coreArchivedIds, corpusIds, ctx, enumerateSessionsShared, error,
+		activityMap, apiRpc, coreArchivedIds, corpusIds, ctx, enumerateSessionsShared, error,
 		failureDetail, loadDormantSession, messageTimeMap, readJson, remainingTitleBudgetMs, resolveSessionTitles,
 		scheduleMessageBackfill, sessionTitleOf, shortSessionId, touchActivity, unarchiveCore,
 		// T-386: an older or test host-deps object without these falls back to the short id.
