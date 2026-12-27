@@ -3,6 +3,7 @@ import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { realpath } from "node:fs/promises";
 import { createBundledGitReadProvider } from "./git-read-bundled-provider.js";
 import { isProtectedPath } from "./protected-paths.js";
+import { localSessionDirectory, workspaceDirectory, workspacePaths } from "./workspace-compat.js";
 
 const MAX_GRAPH_TIPS = 5;
 /** T-221 (5): the most status rows one snapshot keeps (the phone pages through them). */
@@ -31,15 +32,22 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 		const path = relative(resolve(parent), resolve(child));
 		return path === "" || (path !== ".." && !path.startsWith(`..${sep}`) && !isAbsolute(path));
 	};
-	const authorizedRoot = async (cwd) => {
-		if (typeof cwd !== "string" || !cwd) throw failure("repository-not-authorized", 403);
+	const authorizedRoot = async (cwd, current) => {
+		if (typeof cwd !== "string" || !isAbsolute(cwd)) throw failure("repository-not-authorized", 403);
 		try {
 			const canonicalCwd = await realpath(cwd);
-			const workspacePaths = get("workspaceRegistry")?.list?.()?.map((entry) => entry?.path) ?? [];
-			const workspaces = await Promise.all(workspacePaths.filter((path) => typeof path === "string").map((path) => realpath(path).catch(() => null)));
+			const registry = get("workspaceRegistry");
+			const owner = current && registry?.environments ? registry.resolveBySession(current.id) : undefined;
+			if (current && registry?.environments && !owner) throw failure("repository-not-authorized", 403);
+			const paths = owner ? [workspaceDirectory(registry, owner)].filter(Boolean) : workspacePaths(registry);
+			const workspaces = await Promise.all(paths.map((path) => realpath(path).catch(() => null)));
 			if (!workspaces.some((path) => path && inside(canonicalCwd, path))) throw failure("repository-not-authorized", 403);
 			const root = await realpath(await provider.repositoryRoot(canonicalCwd));
 			if (!inside(canonicalCwd, root) || !workspaces.some((path) => path && inside(root, path))) throw failure("repository-not-authorized", 403);
+			if (current && localSessionDirectory(ctx, current) !== cwd) throw failure("repository-not-authorized", 403);
+			if (owner && (registry.resolveBySession(current.id)?.id !== owner.id || workspaceDirectory(registry, owner) !== paths[0])) {
+				throw failure("repository-not-authorized", 403);
+			}
 			return root;
 		} catch (error) {
 			if (["git-provider-unavailable", "not-git-repository"].includes(error?.code)) throw failure(error.code, error.status);
@@ -56,7 +64,7 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 		const value = bindings.get(repositoryId);
 		if (!value || value.sessionId !== sessionId) throw failure("repository-not-authorized", 403);
 		const current = session(sessionId);
-		const currentRoot = await authorizedRoot(current?.header?.cwd);
+		const currentRoot = await authorizedRoot(localSessionDirectory(ctx, current), current);
 		if (currentRoot !== value.root) throw failure("repository-not-authorized", 403);
 		return value;
 	};
@@ -91,13 +99,13 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 		/** T-221: the repository root a session's binding allows (lib/git-write-service.js; same checks as every read). */
 		async rootFor(sessionId, repositoryId) { return (await binding(sessionId, repositoryId)).root; },
 		/** T-221: the repository root of a folder inside a registered workspace, or a 403/404 failure. */
-		authorizeFolder: (cwd) => authorizedRoot(cwd),
+		authorizeFolder: (cwd, current) => authorizedRoot(cwd, current),
 		async capabilitiesForSession(sessionId) {
 			const current = session(sessionId);
 			const base = capabilities();
 			if (!base.available) return base;
 			try {
-				await authorizedRoot(current?.header?.cwd);
+				await authorizedRoot(localSessionDirectory(ctx, current), current);
 				return base;
 			} catch (error) {
 				const reason = ["not-git-repository", "git-provider-unavailable"].includes(error?.code)
@@ -107,7 +115,7 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 		},
 		async repositoryForSession(sessionId) {
 			const current = session(sessionId);
-			const root = await authorizedRoot(current?.header?.cwd);
+			const root = await authorizedRoot(localSessionDirectory(ctx, current), current);
 			const repositoryId = repositoryIdFor(sessionId, root);
 			bindings.set(repositoryId, { sessionId, root });
 			keepBounded(bindings, 256);

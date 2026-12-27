@@ -9,7 +9,7 @@
  */
 import { statSync } from "node:fs";
 import { isTimelineRecord, summarizeEvent } from "../timeline.js";
-import { projectedSelectionOf } from "../host-exec-host.js";
+import { localSessionDirectory, sessionDirectoryById } from "../workspace-compat.js";
 
 const ID = /^(?!acp:)[^\s\u0000-\u001f]{1,300}$/i;
 export const isDshSessionId = (id) => typeof id === "string" && ID.test(id);
@@ -56,7 +56,6 @@ export function createDshSource({ ctx, eventsOf, loadDormantSession }) {
 		const agent = agents?.get?.(id) ?? agents?.list?.().find((a) => a?.session?.id === id);
 		const live = agent?.session ?? ctx.get("sessions")?.get?.(id);
 		let events;
-		let cwd = live?.header?.cwd;
 		const query = ctx.get("sessionQuery");
 		if (live) events = eventsOf(live);
 		else {
@@ -64,13 +63,12 @@ export function createDshSource({ ctx, eventsOf, loadDormantSession }) {
 			const loaded = await loadDormantSession(query, id);
 			if (!loaded?.ok) return null;
 			events = eventsOf(loaded.snapshot);
-			cwd = loaded.snapshot?.header?.cwd ?? (await query.listSessions?.(AbortSignal.timeout(10_000)))?.find((r) => r?.header?.id === id)?.header?.cwd;
 		}
-		const host = await projectedSelectionOf({ sessions: () => ctx.get("sessions"), projections: () => ctx.get("sessionProjections"), query: () => query }, id);
+		const cwd = live ? localSessionDirectory(ctx, live) : await sessionDirectoryById(ctx, id);
 		return {
 			events: hubEventsOfDsh(events), cwd: typeof cwd === "string" ? cwd : "",
 			running: agent?.status === "running" || agent?.status === "busy",
-			remote: Boolean(host) || !localFolder(cwd),
+			remote: !cwd || !localFolder(cwd),
 		};
 	};
 }

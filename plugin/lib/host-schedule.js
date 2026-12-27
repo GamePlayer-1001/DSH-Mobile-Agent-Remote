@@ -29,6 +29,7 @@
  * scheduled tasks", not "update the plugin").
  */
 import { readBody, sendError, sendJson } from "./http-util.js";
+import { byDirectory, hasHostCoordinate } from "./workspace-compat.js";
 
 /** Feature name in /bootstrap `features` (shared with the app's PluginFeature.schedules). */
 
@@ -47,6 +48,7 @@ export function scheduleView(entry) {
 	const target = entry.target && typeof entry.target === "object"
 		? { kind: str(entry.target.kind) ?? "unknown", ...(str(entry.target.sessionId) ? { sessionId: entry.target.sessionId } : {}) }
 		: null;
+	if (target && str(entry.target.create?.workspaceId)) target.workspaceId = entry.target.create.workspaceId;
 	const last = entry.lastDelivery && typeof entry.lastDelivery === "object"
 		? { deliveredAt: str(entry.lastDelivery.deliveredAt) ?? null, targetSessionId: str(entry.lastDelivery.targetSessionId) ?? null }
 		: null;
@@ -119,13 +121,20 @@ export function scheduleTimingOf(t) {
 /** Phone target selector → the host's ScheduleTargetRequest. Returns { target } or { error }. */
 export function scheduleTargetOf(t) {
 	if (!t || typeof t !== "object" || Array.isArray(t)) return { error: "target must be an object" };
+	if (hasHostCoordinate(t) || t.create != null) return { error: "unsupported target location" };
 	if (t.kind === "session") {
 		if (typeof t.sessionId !== "string" || !ID_RE.test(t.sessionId)) return { error: "target.sessionId is not valid" };
 		return { target: { kind: "session", sessionId: t.sessionId } };
 	}
 	if (t.kind === "new_once" || t.kind === "new") {
 		const create = {};
-		if (typeof t.cwd === "string" && t.cwd && t.cwd.length <= 1024) create.cwd = t.cwd;
+		if (t.workspaceId !== undefined) {
+			if (typeof t.workspaceId !== "string" || !ID_RE.test(t.workspaceId) || t.cwd !== undefined) return { error: "invalid target.workspaceId" };
+			create.workspaceId = t.workspaceId;
+		} else if (t.cwd !== undefined) {
+			if (typeof t.cwd !== "string" || !t.cwd || t.cwd.length > 1024) return { error: "invalid target.cwd" };
+			create.cwd = t.cwd;
+		}
 		return { target: { kind: t.kind, ...(Object.keys(create).length ? { create } : {}) } };
 	}
 	return { error: "target.kind is not one the phone can set" };
@@ -181,9 +190,9 @@ function answerThrown(res, err) {
 }
 
 /**
- * @param {{ service: () => any, logger?: any }} deps `service()` returns the host's ctx.schedule or undefined.
+ * @param {{ service: () => any, registry?: () => any, logger?: any }} deps `service()` returns the host's ctx.schedule or undefined.
  */
-export function createScheduleRoutes({ service, logger }) {
+export function createScheduleRoutes({ service, registry, logger }) {
 	const svc = () => {
 		try {
 			const s = service();
@@ -248,6 +257,18 @@ export function createScheduleRoutes({ service, logger }) {
 				if (body === undefined) return true;
 				const parsed = schedulePatchOf(body);
 				if (parsed.error) { sendError(res, 400, "bad-request", parsed.error); return true; }
+				const create = parsed.patch.target?.create;
+				if (create) {
+					try {
+						const workspaces = registry?.();
+						if (create.workspaceId) {
+							if (!workspaces?.environments || !workspaces.get(create.workspaceId)) throw Error();
+						} else if (workspaces?.environments) {
+							const workspace = await byDirectory(workspaces, create.cwd);
+							if (workspace) parsed.patch.target.create = { workspaceId: workspace.id };
+						}
+					} catch { sendError(res, 409, "schedule-workspace-unavailable"); return true; }
+				}
 				const result = await s.edit({ id, action: "update", patch: parsed.patch, ...(parsed.expectedUpdatedAt !== undefined ? { expectedUpdatedAt: parsed.expectedUpdatedAt } : {}) });
 				if (answerMiss(res, result)) return true;
 				sendJson(res, 200, { ok: true, item: scheduleView(result) });

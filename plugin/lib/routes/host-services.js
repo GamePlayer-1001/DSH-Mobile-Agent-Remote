@@ -35,7 +35,7 @@ function handlersFor(deps) {
 	const ctx = deps.ctx;
 	const logger = ctx?.logger;
 	h = {
-		schedules: createScheduleRoutes({ service: () => ctx.get("schedule"), logger }),
+		schedules: createScheduleRoutes({ service: () => ctx.get("schedule"), registry: () => ctx.get("workspaceRegistry"), logger }),
 		search: createSessionSearchRoutes({
 			service: () => ctx.get("sessionQuery"),
 			// T-137: the Agent Hub's held histories too (read when asked: the Hub can be switched on later).
@@ -85,6 +85,7 @@ function handlersFor(deps) {
 		}),
 		execHost: createExecHostRoutes({
 			apiRpc: (...args) => deps.apiRpc(...args),
+			workspaceHosts: () => Boolean(ctx.get("workspaceRegistry")?.environments || ctx.get("execHostPolicy")),
 			toolExecHosts: () => ctx.get("toolExecHosts"),
 			sessions: () => ctx.get("sessions"),
 			projections: () => ctx.get("sessionProjections"),

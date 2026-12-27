@@ -476,7 +476,12 @@ export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(pro
 		return Number.isSafeInteger(p.endSeq) ? { kind: "fork", sourceSessionId: sessionId, atSeq: p.endSeq } : { kind: "new", sourceSessionId: sessionId };
 	}
 
-	return { turnStart, turnEnd, snapshot, list, preview, restore, cwdOf, isRunning: (id) => running.has(id), _previews: previews };
+	function cancelTurn(id) {
+		running.delete(id);
+		based.delete(id);
+		cwds.delete(id);
+	}
+	return { turnStart, turnEnd, cancelTurn, snapshot, list, preview, restore, cwdOf, isRunning: (id) => running.has(id), _previews: previews };
 }
 
 /** The plugin's one instance: fed by the DSH and Agent Hub turn hooks, read by the Git routes (lib/routes/git.js). */

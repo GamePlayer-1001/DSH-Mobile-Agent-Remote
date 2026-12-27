@@ -2,8 +2,8 @@
  * T-337 (D120): a conversation from another agent's own session (Agent Hub, ACP `session/load`) or from our export
  * (T-163, dsh-mobile-app/lib/conversation_export.dart) becomes the history of a NEW DSH session.
  *
- * How it is written: `agents.create({ sessionId, seed, ... })`, the public contract DSH's own `session.fork` uses
- * (0.2.2-rc.5 and 0.3.0-rc.1, test/real-host/session-import.test.mjs). The event shapes follow DSH's own chat import
+ * DSH 0.4 takes the log through sessionData.create and agents.createFromData. Older hosts accept the seed in
+ * agents.create (test/real-host/session-import.test.mjs). The event shapes follow DSH's own chat import
  * (dsh-deepseek-chat-import): one turn per user message, an empty system head in the first turn (a resumed agent
  * replaces it with its real prompt), the title as a user title. Nothing is written to DSH's files by us, and nothing
  * leaves this computer. This file is pure except the small store of what was imported (lib/routes/session-import.js
@@ -16,6 +16,9 @@ import { join } from "node:path";
 import { sweepStaleTmp } from "./state-tmp.js";
 
 export const MAX_IMPORT_FILE_BYTES = 128 * 1024 * 1024;
+// The user role preserves the conversation shape. Its origin is historical
+// content supplied by this importer, never a new instruction from the user.
+export const IMPORTED_MESSAGE_SOURCE = "dsh-mobile-import";
 const MAX_MARKDOWN_BYTES = 8 * 1024 * 1024;
 const MAX_ENTRY_BYTES = 20 * 1024 * 1024;
 const MAX_ENTRIES = 2000;
@@ -221,7 +224,7 @@ export function buildSeed(conversation, { labels, images = () => [], createId = 
 		const content = user ? images(user).map((attachment) => ({ type: "image", attachment })) : [];
 		const words = user?.text ?? "";
 		if (words || !content.length) content.push({ type: "text", text: words });
-		add("user/message", { id: createId(), role: "user", content, source: { kind: "user" } }, { surfaceOp: "append" });
+		add("user/message", { id: createId(), role: "user", content, source: { kind: IMPORTED_MESSAGE_SOURCE } }, { surfaceOp: "append" });
 		if (turn === 1 && conversation.title) add("session/title", { title: conversation.title, messageSeqs: [], source: { kind: "user" } });
 		const text = replies.map((r) => textOfMessage(r, labels)).filter(Boolean).join("\n\n");
 		if (text) {

@@ -6,6 +6,7 @@ import { isAbsolute, join } from "node:path";
 import { fileSha256 } from "./file-digest.js";
 import { isProtectedFile, isProtectedPath, isStillAt, realPathOf, removeCreatedEntry } from "./protected-paths.js";
 import { sendError, sendJson } from "./http-util.js";
+import { hasHostCoordinate, sessionDirectoryById } from "./workspace-compat.js";
 
 /**
  * T-117: no per-file limit (fileBytes stays only as a test seam). One file is bounded by the staging total (4 GiB of
@@ -18,7 +19,6 @@ const validName = (name) => typeof name === "string" && name.length > 0 && name.
   name === name.trim() && name !== "." && name !== ".." && !/[\\/:*?"<>|\0]/.test(name);
 /** Commit failures that no retry of the same task can get past: choosing the file again starts a new one. */
 const PERMANENT = new Set(["upload-checkpoint-lost", "upload-target-changed", "upload-workspace-changed", "upload-checksum", "upload-target-readonly", "path-protected", "link-not-allowed", "not-a-file"]);
-const DORMANT_CWD_MS = 60_000;
 /** File-system refusals: the computer will not let this process write there. */
 const WRITE_DENIED = new Set(["EPERM", "EACCES", "EROFS"]);
 const fail = (status, code) => { throw Object.assign(new Error(code), { status, code }); };
@@ -290,6 +290,8 @@ export class ResumableUploads {
   }
   async create(body, owner, quotaOwner = owner) {
     if (!body || typeof body !== "object" || Array.isArray(body)) fail(400, "bad-upload-metadata");
+    if (hasHostCoordinate(body)) fail(400, "unsupported-host");
+    if (body.workspaceId != null || body.cwd != null || (body.folder != null && body.sessionId != null)) fail(400, "invalid-upload-location");
     const { id, name, size, sha256 } = body;
     const folder = body.folder ?? undefined, sessionId = folder === undefined ? body.sessionId : "";
     if (typeof id !== "string" || !ID.test(id) || typeof sha256 !== "string" || !HASH.test(sha256) || !Number.isSafeInteger(size) || size < 0 || size > this.limits.fileBytes) fail(400, "bad-upload-metadata");
@@ -520,31 +522,10 @@ export class ResumableUploads {
   }
 }
 
-/**
- * The workspace of a session, live or dormant (after a restart no agent is running until the user speaks, and
- * an interrupted upload must still resume). Looking does not wake the session. Listing the stored sessions is
- * not free, so a dormant answer is kept for a minute.
- */
-function sessionWorkspace(ctx) {
-  const dormant = new Map();
-  return async sessionId => {
-    const live = ctx.get("agents")?.get(sessionId)?.session ?? ctx.get("sessions")?.get(sessionId);
-    if (live) return live.header?.cwd;
-    const known = dormant.get(sessionId);
-    if (known && Date.now() - known.at < DORMANT_CWD_MS) return known.cwd;
-    const records = await ctx.get("sessionQuery")?.listSessions?.(AbortSignal.timeout(10_000));
-    const found = records?.find(r => r?.header?.id === sessionId);
-    if (!found) fail(404, "session-not-found");
-    if (dormant.size >= 64) dormant.clear();
-    dormant.set(sessionId, { cwd: found.header.cwd, at: Date.now() });
-    return found.header.cwd;
-  };
-}
-
 export function createResumableUploads(ctx, stateDir) {
   const uploads = new ResumableUploads({
     dir: join(stateDir, "uploads"),
-    workspace: sessionWorkspace(ctx),
+    workspace: (id) => sessionDirectoryById(ctx, id),
   });
   ctx.effect(() => () => uploads.dispose());
   return uploads;
@@ -555,6 +536,8 @@ export async function handleResumableUpload(deps, req, res, url, rest, method) {
   if (rest !== "/files/uploads" && !rest.startsWith("/files/uploads/")) return false;
   const { uploads, relayPeerOf, readJson } = deps;
   try {
+    if (hasHostCoordinate(url.searchParams)) fail(400, "unsupported-host");
+    if (["sessionId", "workspaceId", "folder", "cwd"].some(k => url.searchParams.has(k))) fail(400, "invalid-upload-location");
     const principal = relayPeerOf(req) ?? "token";
     const owner = uploads.owner(req.headers["x-dsh-upload-key"], principal);
     let result;

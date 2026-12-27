@@ -749,8 +749,13 @@ export function dshEventAdapter(tracker, { blocksToText, onToolCall, checkpoints
 		const key = session?.id;
 		if (!key || !event) return;
 		const d = event.data ?? {};
-		// T-132: every call (subagents' too, card or no card) for its approval's risk (lib/approval-risk.js).
+		// Risk classification still runs on a remote host, without a local diff.
 		if (event.type === "tool/call") onToolCall?.({ callId: d.callId, name: d.name, args: d.arguments, cwd: session.header?.cwd });
+		if (!session.header?.cwd || event.type === "workspace-root/change") {
+			tracker.cancel?.({ key });
+			checkpoints?.cancelTurn?.(key);
+			return;
+		}
 		if (session.header?.origin === "subagent") {
 			// A subagent's files are its parent turn's: they must survive the card's narrowing to the turn's own writes.
 			const parent = session.header.parentSession;

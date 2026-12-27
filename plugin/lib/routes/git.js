@@ -8,6 +8,7 @@
 import { requireGet, sendJson } from "../http-util.js";
 import { mobileRemoteStateDir } from "../auto-config.js";
 import { createGitWriteService } from "../git-write-service.js";
+import { hasHostCoordinate, localSessionDirectory } from "../workspace-compat.js";
 import { turnCheckpoints } from "../checkpoints.js";
 import { isProtectedPath } from "../protected-paths.js";
 import { NOT_HANDLED } from "./route-groups.js";
@@ -18,7 +19,7 @@ export function gitWriterFor(deps) {
 	if (deps.gitWrite) return deps.gitWrite;
 	let writer = writers.get(deps.gitRead);
 	if (!writer) {
-		const sessionCwd = (id) => { try { return deps.ctx.get?.("sessions")?.get?.(id)?.header?.cwd ?? null; } catch { return null; } };
+		const sessionCwd = (id) => localSessionDirectory(deps.ctx, deps.ctx.get("sessions")?.get?.(id)) ?? null;
 		writer = createGitWriteService({ gitRead: deps.gitRead, dir: mobileRemoteStateDir(), sessionCwd });
 		writers.set(deps.gitRead, writer);
 	}
@@ -38,7 +39,6 @@ const WRITE_CODES = new Set(["bad-request", "session-not-found", "repository-not
  *  T-312: POST /git/pr/status, /git/pr/context, /git/pr/create. T-319: POST /git/changes, /git/changes/diff. */
 async function handleGitWrite(deps, req, res, url, rest, method) {
 	const { ctx, error, readJson } = deps;
-	const writer = gitWriterFor(deps);
 	const post = rest !== "/git/isolation";
 	if (post ? method !== "POST" : method !== "GET" && method !== "HEAD") {
 		if (post) req.resume?.();
@@ -46,6 +46,14 @@ async function handleGitWrite(deps, req, res, url, rest, method) {
 	}
 	const body = post ? await readJson(req, res) : null;
 	if (post && body === undefined) return;
+	if (hasHostCoordinate(body)) return error(res, 400, "unsupported-host");
+	// Isolation starts with one local folder and finishes by its opaque ID.
+	// The remaining write routes use a session-bound repository exclusively.
+	const isolated = rest === "/git/isolate" || rest === "/git/isolation/finish";
+	if (body?.workspaceId != null || body?.folder != null || (rest !== "/git/isolate" && body?.cwd != null)
+		|| (isolated && (body?.sessionId != null || body?.repositoryId != null))
+		|| (rest !== "/git/isolation/finish" && body?.isolationId != null)) return error(res, 400, "invalid-git-location");
+	const writer = gitWriterFor(deps);
 	try {
 		let value;
 		if (rest === "/git/isolate") value = await writer.isolate(body);
@@ -97,17 +105,20 @@ async function handleCheckpoints(deps, req, res, url, rest, method) {
 	}
 	const body = get ? { sessionId: url.searchParams.get("sessionId") ?? "", cwd: url.searchParams.get("cwd") ?? undefined } : await readJson(req, res);
 	if (body === undefined) return;
+	if (hasHostCoordinate(body)) return error(res, 400, "unsupported-host");
+	if (body?.workspaceId != null || body?.folder != null) return error(res, 400, "invalid-git-location");
 	try {
 		const sessionId = typeof body?.sessionId === "string" ? body.sessionId : "";
 		if (!sessionId) throw Object.assign(new Error("bad-request"), { status: 400, code: "bad-request" });
-		let header = null;
-		try { header = ctx.get?.("sessions")?.get?.(sessionId)?.header ?? null; } catch { header = null; }
-		const known = sessionId.startsWith("acp:") ? deps.agentHub?.maySend?.(req, sessionId) === true : Boolean(header) || Boolean(store.cwdOf(sessionId));
+		const hub = sessionId.startsWith("acp:");
+		const session = hub ? undefined : ctx.get("sessions")?.get?.(sessionId);
+		const known = hub ? deps.agentHub?.maySend?.(req, sessionId) === true : Boolean(session);
 		if (!known) throw Object.assign(new Error("session-not-found"), { status: 404, code: "session-not-found" });
-		const cwd = store.cwdOf(sessionId, header?.cwd ?? (typeof body.cwd === "string" ? body.cwd : null));
+		const cwd = hub ? store.cwdOf(sessionId, body.cwd) : localSessionDirectory(ctx, session);
+		if (body.cwd != null && body.cwd !== cwd) return error(res, 409, "workspace-mismatch");
 		if (typeof cwd !== "string" || isProtectedPath(cwd)) throw Object.assign(new Error("path-protected"), { status: 403, code: typeof cwd === "string" ? "path-protected" : "bad-request" });
 		try {
-			await deps.gitRead.authorizeFolder(cwd);
+			await deps.gitRead.authorizeFolder(cwd, session);
 		} catch (err) {
 			if (get && err?.code === "not-git-repository") return sendJson(res, 200, { ok: true, available: false, reason: "not-git", checkpoints: [] });
 			throw err;
@@ -131,6 +142,12 @@ export async function handleGitRoutes(deps, req, res, url, rest, method, miss) {
 	const {
 		ctx, error, gitRead,
 	} = deps;
+	if (rest.startsWith("/git/")) {
+		const query = url.searchParams;
+		if (hasHostCoordinate(query)) return error(res, 400, "unsupported-host");
+		if (query.has("workspaceId") || query.has("folder") || (rest !== "/git/checkpoints" && query.has("cwd"))
+			|| (method === "POST" && (query.has("sessionId") || query.has("repositoryId")))) return error(res, 400, "invalid-git-location");
+	}
 	if (rest === "/git/checkpoints" || rest === "/git/checkpoints/preview" || rest === "/git/checkpoints/restore") return handleCheckpoints(deps, req, res, url, rest, method); // T-311
 	// GET /git/commit stays the read (commit details); POST /git/commit is the T-221 request.
 	if (WRITE_ROUTES.has(rest) || (rest === "/git/commit" && method === "POST")) return handleGitWrite(deps, req, res, url, rest, method);

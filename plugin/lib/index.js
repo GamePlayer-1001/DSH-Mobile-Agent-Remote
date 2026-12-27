@@ -20,6 +20,7 @@ import { createUserMessage } from "@deepseek-ai/dsh-llm";
 import { setSandboxMode } from "@deepseek-ai/dsh-sandbox-policy";
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import { createTitleCache } from "./session-title-cache.js";
+import { sessionForToolEvents, workspacePaths } from "./workspace-compat.js";
 import { createSessionTitleRefresher, DEFAULT_TITLE_REFRESH_BUDGET_MS, DEFAULT_TITLE_REFRESH_CONCURRENCY } from "./session-title-refresh.js";
 export { normalizeCodexUsage, normalizeDeepSeekBalance, normalizeOpenCodeUsage, usageWindowLabel } from "./account-usage.js";
 import { createMemoryHost } from "./memory/host.js"; import { sideQuestionForks } from "./side-question.js";
@@ -66,7 +67,7 @@ import { askDetail, createApprovalRisk } from "./approval-risk.js"; // T-132
 import { compareSessionsForList, latestMessageTimeOf, planMessageTimePrune } from "./session-list.js";
 import { STREAM_CURSOR_HEADER, createStreamLog } from "./event-stream-log.js"; import { pingDue, quietAllows, wantsQuiet } from "./quiet-stream.js"; // T-225
 import { createFirstLines } from "./session-first-line.js"; // T-386
-import { EVENT_TIMELINE_CAPABILITIES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isTimelineRecord, isVisibleConversationMessage, markWristMessage, stripConversationReferences, summarizeEvent } from "./timeline.js";
+import { EVENT_TIMELINE_CAPABILITIES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isTimelineRecord, isVisibleConversationMessage, markWristMessage, stripConversationReferences, phoneTimelineEvent } from "./timeline.js";
 import { SEEDED_PREFIX_ERROR_MESSAGE, classifyTurnOutlineReadError, createTurnOutlineQueue, raceWithDeadline, turnOutlineCapabilityOf, turnOutlineStateOf } from "./turn-outline.js";
 import { handleAppStateRoutes } from "./routes/app-state.js";
 import { handleBackupRoutes } from "./routes/backup.js";
@@ -1082,14 +1083,12 @@ export function apply(ctx, configInput) {
 		const ids = registry?.archivedSessionIds;
 		return new Set(Array.isArray(ids) ? ids.map(String) : []);
 	};
-	/** 恢复（取消归档）：直接改内核 workspace 状态（内核暂无公开 unarchive RPC）。
-	 *  v3.1.6(issue #19)：`enqueueOperation` / `requireState` / `setState` 三者都是宿主
-	 *  **TS-private** 成员，没有契约保证，且本处此前**未加任何守卫**。0.2.0 恰好仍在提供，
-	 *  但缺任何一个都只会在深处抛 TypeError 并被上层吞成"取消归档没反应"。改为显式判定。 */
+	/** Use the public registry method when present. Keep the old fallback on legacy storage only. */
 	const unarchiveCore = async (sessionId) => {
 		const registry = ctx.get("workspaceRegistry");
 		if (!registry) throw Object.assign(new Error("workspace registry unavailable"), { status: 503 });
-		if (typeof registry.enqueueOperation !== "function"
+		if (typeof registry.unarchiveSession === "function") return registry.unarchiveSession(sessionId);
+		if (registry.environments || typeof registry.enqueueOperation !== "function"
 			|| typeof registry.requireState !== "function"
 			|| typeof registry.setState !== "function") {
 			throw Object.assign(new Error("workspace state write is unavailable on this host"), { status: 503 });
@@ -1655,7 +1654,16 @@ export function apply(ctx, configInput) {
 	});
 	void notifyPhone.start().catch((err) => logger.warn(`mobile-remote: push-to-phone address not opened (${err?.code ?? err})`));
 	ctx.effect(() => () => void notifyPhone.close());
-	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); const screenControl = createScreenControl({ ctx, pcName: config.relay?.name, deviceKind: (req) => { const id = relayPeerOf(req); return id === null ? "phone" : (relay?.devices?.kindOf?.(id) ?? "nobody"); } }); /* audit F6: paired phones only */ const optionalFeatures = () => [...phoneActions.features(), ...screenControl.features()]; const turnResults = createTurnTracker({ broadcast: (frame) => { if (!agentHub.broadcastTurnResult?.(frame)) broadcast(frame); }, enabled: () => config.turnResult?.enabled !== false, active: () => connections.size > 0 || phonePush.active, workspaces: () => { try { return (ctx.get("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } }, logger }); const askRisk = createApprovalRisk(); const onTurnEvent = dshEventAdapter(turnResults, { blocksToText, onToolCall: askRisk.noteCall }); if (config.turnResult?.enabled !== false) { const off = registerFeature("turn-result"); ctx.effect(() => off); } { const off = registerSessionFolders(config); ctx.effect(() => off); } /* T-192 */ // T-52: tools from this PC to the phone's Toolbox tab; T-99: screen control, only for a phone that announced `x-dsh-screen-control` (the site APK); T-104: the result card
+	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); const screenControl = createScreenControl({ ctx, pcName: config.relay?.name, deviceKind: (req) => { const id = relayPeerOf(req); return id === null ? "phone" : (relay?.devices?.kindOf?.(id) ?? "nobody"); } }); /* audit F6: paired phones only */ const optionalFeatures = () => [...phoneActions.features(), ...screenControl.features()];
+	const turnResults = createTurnTracker({
+		broadcast: (frame) => { if (!agentHub.broadcastTurnResult?.(frame)) broadcast(frame); },
+		enabled: () => config.turnResult?.enabled !== false,
+		active: () => connections.size > 0 || phonePush.active,
+		workspaces: () => workspacePaths(ctx.get("workspaceRegistry")), logger,
+	});
+	const askRisk = createApprovalRisk();
+	const onTurnEvent = dshEventAdapter(turnResults, { blocksToText, onToolCall: askRisk.noteCall });
+	if (config.turnResult?.enabled !== false) { const off = registerFeature("turn-result"); ctx.effect(() => off); } { const off = registerSessionFolders(config); ctx.effect(() => off); } /* T-192 */ // T-52: tools from this PC to the phone's Toolbox tab; T-99: screen control, only for a phone that announced `x-dsh-screen-control` (the site APK); T-104: the result card
 	const agentHub = createAgentHub({ ctx, config, logger, usageHistory, readJson, error, connections, relayPeerOf, relay: () => relay, dshDefaults: async () => (await apiRpc("session.models", {}))?.default, turnResults, onDiscussionEvent: (n) => { void pushSend(n.kind, n.sessionId, n.title, "").catch(() => {}); }, onAsk: (a) => notifyAskDeferred(a.sessionId, a.isPending, () => a.kind === "approval" ? notifyNeedsAnswer(a.sessionId, askDetail(a.toolName), a.allowFromPush === false ? undefined : { type: "approval", id: a.id, risk: a.risk, plan: a.plan, text: a.preview }, a.title || a.agent, a.allowFromPush === false ? a.id : undefined, { agent: a.agent, toolName: a.toolName, hasOptions: a.hasOptions, delegation: a.delegation }) : notifyNeedsAnswer(a.sessionId, "agent 正在等待你的回答", undefined, a.title || a.agent)), onSettled: (a) => void phonePush.resolved(a.id), onTurnEvent: (s, e) => interrupted.onHubEvent(s, e), onUsageLimit: (l) => quota.noteLimit(l), launchEnv: quota.launchEnv, dshReads: () => ({ eventsOf, loadDormantSession }), streamLog, notifyPhone, phoneParts: [phoneActions, screenControl] }); ctx.effect(() => () => agentHub.dispose()); hubForKeepAwake = agentHub; // R5: off unless agentHub.enabled
 	// ── v2.7 任务（jobs）视图：与 PC 端 GUI 同源（apiproxy 模式）──
 	// 内核任务注册表（ctx.jobs）按会话（agent）隔离；任务视图随 session/jobs 帧下发。
@@ -1801,7 +1809,7 @@ export function apply(ctx, configInput) {
 	};
 	const onSessionEvent = (session, event) => {
 		if (isLiveTimelineRecord(event)) {
-			broadcast({ type: "session/event", sessionId: session.id, event: summarizeEvent(event) });
+			broadcast({ type: "session/event", sessionId: session.id, event: phoneTimelineEvent(event) });
 		}
 		// 会话有动静 = 标题可能变化：使该会话的标题缓存失效（活跃会话本就实时取标题，
 		// 休眠会话不受影响——它没有实时事件流）
@@ -1823,8 +1831,13 @@ export function apply(ctx, configInput) {
 		// 工具活动、生命周期、协议元数据、系统注入都不算。这是会话列表的新排序依据。
 		if (isVisibleConversationMessage(event)) touchMessageTime(session.id, event.time);
 		// 长期记忆写入（T7 + T-50）：lib/memory/turn-hook.js decides at turn/end what to keep.
-		memory.turns.onEvent(session, event); onTurnEvent(session, event); agentHub.dshEvent?.(session, event); // T-104 result card; T-390 DSH seats
-		contextRestore.onEvent(session, event); interrupted.onEvent(session, event);
+		memory.turns.onEvent(session, event); agentHub.dshEvent?.(session, event);
+		// Local Git snapshots, file previews and context recovery require a
+		// known local execution target for this turn's tools.
+		const view = sessionForToolEvents(ctx, session);
+		onTurnEvent(view, event);
+		if (view.header.cwd) contextRestore.onEvent(view, event);
+		interrupted.onEvent(view, event);
 		// T-15/T-32: a message the user typed in any client is activity (break reminder, proactive
 		// gates, silence decay); injected messages and subagent sessions are not (isUserActivityEvent).
 		if (isUserActivityEvent(session, event)) noteUserActivity({ typed: true });
@@ -3637,8 +3650,5 @@ export function apply(ctx, configInput) {
 		};
 	}, "mobile-remote: /m routes and event bridge");
 }
-
-
-
 
 

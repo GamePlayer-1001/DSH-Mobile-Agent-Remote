@@ -8,6 +8,7 @@
 import { FILE_RANGE_CAPABILITIES } from "../api-helpers.js";
 import { HOST_LIMITS, bootstrapTables } from "../bootstrap-tables.js";
 import { hostDshVersion } from "../host-version.js";
+import { localSessionDirectory } from "../workspace-compat.js";
 import { readBody, requireGet, requirePost, sendError, sendJson } from "../http-util.js";
 import { protocolInfo } from "../protocol.js";
 import { EVENT_TIMELINE_CAPABILITIES } from "../timeline.js";
@@ -45,7 +46,7 @@ export async function handleAppStateRoutes(deps, req, res, url, rest, method, mi
 			: [];
 		if (!computer) agentList.push(...(deps.agentHub?.runningRows?.(req) ?? [])); // T-402: the Hub's running turns too
 		const sessionList = sessions
-			? sessions.list().map((session) => ({ id: session.id, createdAt: session.header.createdAt, cwd: session.header.cwd, title: sessionTitleOf(session) ?? untitledSessionTitle(session.id, session) }))
+			? sessions.list().map((session) => ({ id: session.id, createdAt: session.header.createdAt, cwd: localSessionDirectory(ctx, session), title: sessionTitleOf(session) ?? untitledSessionTitle(session.id, session) }))
 			: [];
 		// v2.9.0：LAN 桥**实际监听成功**时首选地址 = 桥地址（手机可达），回环地址仅本机自连兜底；
 		// 绑定失败（EADDRINUSE/端口非法）→ 回退 webserver 地址，扫码不指向死端口
