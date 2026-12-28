@@ -25,9 +25,13 @@ import { redactPathText } from "./api-helpers.js";
 // 0.2.2-rc.2 on have only the new one. "subagent.interrupt" now names the new endpoint and
 // "subagent.interruptByParent" the old one, which /subagents/interrupt tries only when the host
 // reports the new endpoint as missing (isEndpointUnavailable).
+// DSH 0.3.0 (stable feed 0.3.0-rc.1, checked 2026-12-13 against @deepseek-ai/dsh-api-remotes): the model catalog moved
+// from the session controller (`session/modelCatalog`) to the settings controller (`models/catalog`), same empty
+// parameters and the same result shape ({ default, routableProviders, groups }). The new name is asked first; a host
+// without it (0.2.x) gets the old one (RPC_ENDPOINT_FALLBACKS), and the endpoint that answered is remembered.
 const goalRefArgs = (p) => ({ agentId: p.sessionId, ref: p.ref });
 export const RPC_ENDPOINT_RENAMES = {
-	"session.models": "session/modelCatalog",
+	"session.models": "models/catalog",
 	"session.history": "session/control",
 	"subagent.list": "subagents/list",
 	"subagent.interrupt": "subagents/interruptByUser",
@@ -46,6 +50,7 @@ export const RPC_PAYLOAD_ADAPTER = {
 	"session.fork": (p) => ({ request: p }),
 	"session.rename": (p) => ({ request: p }),
 	"session.models": () => ({}),
+	"settings.describe": () => ({}), // T-335: no parameters
 	"session.history": () => ({}),
 	"session.control": () => ({}),
 	"workspace.archiveSession": (p) => ({ request: p }),
@@ -57,6 +62,13 @@ export const RPC_PAYLOAD_ADAPTER = {
 	"goal.pause": goalRefArgs,
 	"goal.resume": goalRefArgs,
 	"goal.complete": goalRefArgs,
+	// T-330: `agentTeams/setEnabled(agentId, enabled)`; the agent id of a session is its session id.
+	"agentTeams.setEnabled": (p) => ({ agentId: p.sessionId, enabled: p.enabled }),
+	// T-336: the desktop's "execHostOption" endpoints take their wire arguments flat (sessionId, handle, path, cwd).
+	"execHostOption.state": (p) => p,
+	"execHostOption.listDirectories": (p) => p,
+	"execHostOption.setSelection": (p) => p,
+	"execHostOption.clearSelection": (p) => p,
 };
 /**
  * Gateway error codes that mean "this host has no such endpoint" (as opposed to a failed call):
@@ -69,6 +81,30 @@ const ENDPOINT_UNAVAILABLE_CODES = new Set([
 	"gateway/method-unavailable",
 ]);
 export const isEndpointUnavailable = (err) => ENDPOINT_UNAVAILABLE_CODES.has(err?.code);
+
+/** Older names to try when the host has no endpoint under the current one. */
+export const RPC_ENDPOINT_FALLBACKS = {
+	"session.models": ["session/modelCatalog"],
+};
+const answeredBy = new WeakMap(); // gateway → Map(method → endpoint that answered)
+
+/** Unary call of plugin method [method] through [gateway]: the current endpoint name, then its fallbacks. */
+export async function invokeRpc(gateway, method, adapted) {
+	const names = [RPC_ENDPOINT_RENAMES[method] ?? method.replace(".", "/"), ...(RPC_ENDPOINT_FALLBACKS[method] ?? [])];
+	let known = answeredBy.get(gateway);
+	if (!known) answeredBy.set(gateway, (known = new Map()));
+	const first = known.get(method);
+	const order = first ? [first, ...names.filter((n) => n !== first)] : names;
+	for (let i = 0; ; i++) {
+		try {
+			const value = await gateway.invoke(order[i], adapted);
+			if (names.length > 1) known.set(method, order[i]);
+			return value;
+		} catch (err) {
+			if (i === order.length - 1 || !isEndpointUnavailable(err)) throw err;
+		}
+	}
+}
 
 // 流式端点：只取首帧（如 session/control 基线流），unary invoke 会被网关拒绝
 export const RPC_STREAM_METHODS = new Set(["session.control"]);

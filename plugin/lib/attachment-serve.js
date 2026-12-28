@@ -16,6 +16,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Buffer } from "node:buffer";
+import { SERVED_FILE_HEADERS } from "./http-util.js";
 
 export const THUMB_MIN_BYTES = 200 * 1024;
 export const THUMB_EDGE = 480;
@@ -162,7 +163,7 @@ export async function sendAttachment(req, res, buf, { mediaType, meta, key, thum
 		bytes: buf.length,
 		name: typeof meta?.name === "string" ? meta.name : null,
 	};
-	const base = { "cache-control": "private, max-age=3600", connection: "close", "x-attachment-meta": asciiJson(fullMeta) };
+	const base = { "cache-control": "private, max-age=3600", connection: "close", "x-attachment-meta": asciiJson(fullMeta), ...SERVED_FILE_HEADERS };
 	if (wantThumb && thumbs) {
 		const thumb = await (thumbnailer ?? sharedThumbnailer(logger)).thumbnail(key, buf, mediaType);
 		if (thumb) {

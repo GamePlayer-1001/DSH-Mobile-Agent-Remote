@@ -12,8 +12,8 @@
  * and other functional context stay separate.
  *
  * Import checks structure only (valid JSON with the fields the app reads, of the right types).
- * There are no content rules. Import is paid; the check is the app's (its entitlement), the
- * plugin side stays entitlement-free. The three originals below are free.
+ * There are no content rules. Import is free (D135, T-398; it was paid under D11) and nothing on
+ * either side checks an entitlement. The three originals below are free too.
  *
  * DSH Mobile is a work tool (D1, D7): the originals express work state, not a relationship.
  */

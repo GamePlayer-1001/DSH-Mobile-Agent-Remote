@@ -96,6 +96,7 @@ async function connectInner({ signalPhone, werift, device, room, pcPub, name = "
 	dc.onMessage.subscribe(pump);
 	pump();
 	clearTimeout(deadline);
+	mux.ping().catch(() => {}); // the other computer wants one frame it can decrypt soon after the handshake (see phone.js)
 	return {
 		info,
 		mux,

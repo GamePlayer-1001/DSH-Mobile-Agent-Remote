@@ -18,12 +18,22 @@
  * version with "this QR code comes from a newer DSH, please update the app" (their own text), which
  * is the right advice. Links with a relay stay `v=1`, readable by every app. The desktop panel keeps
  * the old token QR for apps that cannot be updated yet, labelled as unencrypted.
+ *
+ * T-412 (route B): `t=<wss://public host>` (at most 2) is a tunnel of the user's own to this computer's tunnel port
+ * (./own-tunnel.js). The phone dials `<t>/v1/lan` and runs the same Noise handshake as on the LAN: no token, no
+ * ticket, no relay room in the path. Only `wss://` to a public host name (./own-routes.js isAllowedTunnelUrl).
+ * Apps before T-412 ignore the parameter. A link with only `t=` (no relay, no LAN address) is `v=2`.
  */
 import { b64u } from "./crypto.js";
 import { trimTrailingSlashes } from "../trim-slashes.js";
+import { isGlobalIpv6 } from "../net-interfaces.js";
+import { isAllowedTunnelUrl } from "./own-routes.js";
 
 const ROOM_RE = /^[0-9a-f]{32}$/;
 const MAX_URIS = 4;
+/** LAN addresses: up to 4 IPv4 and 2 global IPv6 (T-208). */
+const MAX_LAN = 6;
+const MAX_TUNNEL = 2;
 
 const isLoopbackHost = (h) => h === "localhost" || h === "127.0.0.1" || h === "[::1]" || h === "::1";
 
@@ -47,26 +57,37 @@ function isLanIPv4(host) {
 	return a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127);
 }
 
-/** 局域网加密通道的地址是否可接受：`ws://<局域网 IPv4>:<端口>`，不带账号、路径、查询串、片段。 */
+/** T-208: a global IPv6 address in brackets (`[2001:470::5]`, as URL.hostname gives it). */
+function isGlobalIPv6Host(host) {
+	const m = /^\[([0-9a-f:]+)\]$/i.exec(host);
+	return m !== null && isGlobalIpv6(m[1]);
+}
+
+/**
+ * 局域网加密通道的地址是否可接受：`ws://<局域网 IPv4>:<端口>`，或（T-208）`ws://[<全局 IPv6>]:<端口>`；
+ * 不带账号、路径、查询串、片段。全局 IPv6 与 wss 中继地址同等风险：通道是 Noise，只认二维码里的公钥。
+ * Apps before T-208 drop the IPv6 entries (they filter, then take 4), so they still see their IPv4 ones.
+ */
 export function isAllowedLanUrl(s) {
 	try {
 		const u = new URL(s);
 		if (u.protocol !== "ws:" || u.username || u.password || u.search || u.hash) return false;
 		if (u.pathname !== "/" && u.pathname !== "") return false;
 		if (!/^ws:\/\/[^/]+\/?$/.test(s)) return false; // URL 会把空路径补成 "/"，原文里不能有路径
-		return isLanIPv4(u.hostname) && u.port !== "";
+		return (isLanIPv4(u.hostname) || isGlobalIPv6Host(u.hostname)) && u.port !== "";
 	} catch {
 		return false;
 	}
 }
 
-export function buildPairingUri({ relays, roomId, pcPub, otp, name, lan = [] }) {
+export function buildPairingUri({ relays, roomId, pcPub, otp, name, lan = [], tunnel = [] }) {
 	if (!ROOM_RE.test(roomId)) throw new Error("bad room id");
 	if (pcPub.length !== 32) throw new Error("bad public key");
 	if (!Array.isArray(relays) || relays.length > MAX_URIS) throw new Error("need 0-4 relay urls");
 	for (const r of relays) if (!isAllowedRelayUrl(r)) throw new Error(`relay url must be wss:// : ${r}`);
-	const lanOk = (Array.isArray(lan) ? lan : []).filter(isAllowedLanUrl).slice(0, MAX_URIS);
-	if (relays.length === 0 && lanOk.length === 0) throw new Error("need a relay url or a LAN address");
+	const lanOk = (Array.isArray(lan) ? lan : []).filter(isAllowedLanUrl).slice(0, MAX_LAN);
+	const tunnelOk = (Array.isArray(tunnel) ? tunnel : []).filter(isAllowedTunnelUrl).map((t) => trimTrailingSlashes(t)).slice(0, MAX_TUNNEL);
+	if (relays.length === 0 && lanOk.length === 0 && tunnelOk.length === 0) throw new Error("need a relay url or a LAN address");
 	const q = new URLSearchParams();
 	q.set("v", relays.length === 0 ? "2" : "1");
 	q.set("room", roomId);
@@ -74,6 +95,7 @@ export function buildPairingUri({ relays, roomId, pcPub, otp, name, lan = [] }) 
 	q.set("otp", otp);
 	for (const r of relays) q.append("r", trimTrailingSlashes(r));
 	for (const l of lanOk) q.append("lan", trimTrailingSlashes(l));
+	for (const t of tunnelOk) q.append("t", t);
 	if (name) q.set("n", String(name).slice(0, 40));
 	return `dsh://pair?${q.toString()}`;
 }
@@ -98,7 +120,8 @@ export function parsePairingUri(uri) {
 	const relays = p.getAll("r").map((r) => trimTrailingSlashes(r));
 	if (relays.length > MAX_URIS || (v === "1" && relays.length === 0)) throw new Error(v === "1" ? "need 1-4 relay urls" : "need 0-4 relay urls");
 	for (const r of relays) if (!isAllowedRelayUrl(r)) throw new Error("relay url must be wss://");
-	const lan = p.getAll("lan").filter(isAllowedLanUrl).map((l) => trimTrailingSlashes(l)).slice(0, MAX_URIS);
-	if (relays.length === 0 && lan.length === 0) throw new Error("need a relay url or a LAN address");
-	return { room, pk, otp, relays, lan, name: p.get("n") ?? "" };
+	const lan = p.getAll("lan").filter(isAllowedLanUrl).map((l) => trimTrailingSlashes(l)).slice(0, MAX_LAN);
+	const tunnel = p.getAll("t").filter(isAllowedTunnelUrl).map((t) => trimTrailingSlashes(t)).slice(0, MAX_TUNNEL);
+	if (relays.length === 0 && lan.length === 0 && tunnel.length === 0) throw new Error("need a relay url or a LAN address");
+	return { room, pk, otp, relays, lan, tunnel, name: p.get("n") ?? "" };
 }

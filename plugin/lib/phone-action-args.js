@@ -1,5 +1,6 @@
 /**
- * Phone actions (plan §5.6, T-41): the five agent tools and their strict argument checks.
+ * Phone actions (plan §5.6, T-41): the agent tools and their strict argument checks (the first five here; T-395's six
+ * that work without the screen in lib/phone-action-args-quiet.js).
  *
  * The agent is untrusted input: every field is length- and shape-bounded, unknown fields are
  * rejected, and there is no free-form intent extra, shell string or URL scheme other than http(s).
@@ -9,7 +10,9 @@
  * Arguments are user data. Nothing in this file logs them.
  */
 
-export const ACTIONS = Object.freeze(["add_reminder", "add_event", "set_alarm", "set_timer", "open_link"]);
+import { QUIET_ACTIONS, QUIET_SPECS, QUIET_VALIDATORS } from "./phone-action-args-quiet.js";
+
+export const ACTIONS = Object.freeze(["add_reminder", "add_event", "set_alarm", "set_timer", "open_link", ...QUIET_ACTIONS]);
 export const TOOL_NAMES = Object.freeze(Object.fromEntries(ACTIONS.map((a) => [a, `phone_${a}`])));
 
 export const MAX_TITLE = 200;
@@ -130,6 +133,7 @@ const VALIDATORS = {
 		if (bad) return { ok: false, error: bad };
 		return collect({ url: validateLink(a.url) });
 	},
+	...QUIET_VALIDATORS,
 };
 
 /** @returns {{ok: true, value: object} | {ok: false, error: string}} The error never repeats the argument values. */
@@ -172,4 +176,5 @@ export const TOOL_SPECS = Object.freeze({
 		description: "Open a web link (http or https only) on the user's phone. The phone shows the full address and asks the user to confirm first.",
 		parameters: { type: "object", additionalProperties: false, required: ["url"], properties: { url: str("http(s) URL without a user name or password", MAX_URL) } },
 	},
+	...QUIET_SPECS,
 });

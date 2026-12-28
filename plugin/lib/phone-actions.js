@@ -138,7 +138,7 @@ export const createPhoneActions = ({ ctx, broadcast, phoneConnected, pcName, can
 		if (typeof tools?.register !== "function") { try { tools = ctx.tools; } catch { tools = undefined; } }
 		return typeof tools?.register === "function" ? tools : undefined;
 	};
-	/** All five tools or none. Returns the disposers, or null when the host refused one. */
+	/** All the tools or none. Returns the disposers, or null when the host refused one. */
 	const addTools = (tools, options) => {
 		const disposers = [];
 		try {
@@ -183,10 +183,7 @@ export const createPhoneActions = ({ ctx, broadcast, phoneConnected, pcName, can
 		// The turn an action belongs to: "Allow this turn" on the phone is keyed on it.
 		let offTurns;
 		try {
-			offTurns = ctx.on?.("session/event", (session, event) => {
-				if (event?.type === "turn/start") turns.set(session.id, `t${++turnSeq}-${now().toString(36)}`);
-				else if (event?.type === "turn/end") turns.delete(session.id);
-			});
+			offTurns = ctx.on?.("session/event", (session, event) => noteTurn(session?.id, event?.type));
 		} catch { /* a host without session events: every action is "allow once" */ }
 		ctx.effect?.(() => () => {
 			try { offTurns?.(); } catch { /* ignore */ }
@@ -197,6 +194,12 @@ export const createPhoneActions = ({ ctx, broadcast, phoneConnected, pcName, can
 			for (const id of [...pending.keys()]) settle(id, { status: "cancelled", detail: "plugin stopped" });
 		});
 		return true;
+	};
+
+	const noteTurn = (sessionId, type) => {
+		if (typeof sessionId !== "string" || sessionId === "") return;
+		if (type === "turn/start") turns.set(sessionId, `t${++turnSeq}-${now().toString(36)}`);
+		else if (type === "turn/end") turns.delete(sessionId);
 	};
 
 	/** `POST /api/phone-action-result`. Always answers the request; returns true. */
@@ -233,6 +236,20 @@ export const createPhoneActions = ({ ctx, broadcast, phoneConnected, pcName, can
 		pendingCount: () => pending.size,
 		/** Requests still waiting, for a phone that connects now (T-35: Allow on the lock screen opened the app). */
 		pendingFrames: () => [...pending.values()].map((e) => e.frame).filter((f) => f && f.expiresAt > now()),
+		/**
+		 * T-365: the same tools for the Agent Hub's sessions (Codex, Antigravity…), through its dsh-team MCP server
+		 * (lib/acp/phone-tools.js): offered under the same condition as to DSH's own agent, asked on the phone the same way.
+		 */
+		agentTools: {
+			names: () => ACTIONS.map((a) => TOOL_NAMES[a]),
+			specs: () => (supported && capable.active() ? ACTIONS.map((a) => ({ name: TOOL_NAMES[a], description: TOOL_SPECS[a].description, inputSchema: TOOL_SPECS[a].parameters })) : []),
+			call: (name, args, exec) => {
+				const action = ACTIONS.find((a) => TOOL_NAMES[a] === name);
+				if (!action || !supported) throw new Error(`unknown tool: ${String(name).slice(0, 60)}`);
+				return toolFor(action).execute(args, exec);
+			},
+			turn: noteTurn,
+		},
 		/** T-35: Cancel on the lock screen. False when the request is no longer pending. */
 		cancelFromPush: (id) => settle(id, { status: "cancelled", detail: "cancelled on the phone's lock screen" }, { byPhone: true }),
 	};

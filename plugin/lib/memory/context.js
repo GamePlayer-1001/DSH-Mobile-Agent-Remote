@@ -29,6 +29,10 @@ const PROMISES_HEADER =
 /** T-50: "stop mentioning X". Followed by the terms. */
 const MUTED_HEADER = "用户要求你不要主动提起这些内容（用户自己提到时可以正常回答）：";
 
+/** One block of remembered facts, "" for none. Also a companion's (./host.js). */
+export const memoryBlock = (body) => (body ? `${HEADER}\n${body}` : "");
+export const mutedBlock = (terms) => (terms.length > 0 ? `${MUTED_HEADER}${terms.map((t) => `「${t}」`).join("、")}` : "");
+
 /**
  * 造一个 `ctx.systemPrompt.context(...)` 用的 provider。
  *
@@ -54,13 +58,13 @@ export function createMemoryContextProvider({
         query: queryFor(context) ?? "",
         maxChars,
       });
-      const parts = body ? [`${HEADER}\n${body}`] : [];
+      const parts = body ? [memoryBlock(body)] : [];
       // T-50: follow-ups the agent committed to, and what the user asked it to stop bringing up. Optional on the
       // store so a test double with only contextFor keeps working.
       const promises = store.promisesContextFor?.(mode) ?? "";
       if (promises) parts.push(`${PROMISES_HEADER}\n${promises}`);
       const muted = store.mutedTermsFor?.() ?? [];
-      if (muted.length > 0) parts.push(`${MUTED_HEADER}${muted.map((t) => `「${t}」`).join("、")}`);
+      if (muted.length > 0) parts.push(mutedBlock(muted));
       return parts.join("\n\n");
     } catch {
       // 库坏了 / 磁盘满 / 脱敏后为空：这一轮没有记忆，对话照常。

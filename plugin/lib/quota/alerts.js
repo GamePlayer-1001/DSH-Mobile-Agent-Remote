@@ -6,6 +6,8 @@
  * at least REARM points above the level again). When a window drops below 5% at once, only the 5% alert goes out and
  * the 20% one counts as sent. Everything that fires in one step is merged into one push by the caller.
  *
+ * T-230: the levels can be changed from the phone (`opts.levels`, up to two; [] = off); 20 and 5 stay the default.
+ *
  * state = { [key]: { below: { [level]: firstAtMs }, sent: { [level]: atMs }, seen: atMs } }
  * key   = `${agent}|${source}|${window}`
  */
@@ -23,12 +25,13 @@ export const alertKey = (r) => `${r.agent}|${r.source ?? ""}|${r.window}`;
  * Feed one round of readings.
  * @param {object} state  mutated in place (and returned)
  * @param {{ agent:string, source?:string, window:string, remainingPercent:number, resetAt?:string }[]} readings
- * @param {{ now:number, canFire?:boolean }} opts canFire false: track but fire nothing (no phone to tell yet)
+ * @param {{ now:number, canFire?:boolean, levels?:number[] }} opts canFire false: track but fire nothing (no phone to tell yet)
  * @returns {{ state:object, fired:{ key, agent, source, window, level, remainingPercent, resetAt? }[], confirm:boolean }}
  *   confirm: a reading went below a level for the first time; read again in a minute.
  */
-export function stepAlerts(state, readings, { now, canFire = true } = {}) {
+export function stepAlerts(state, readings, { now, canFire = true, levels: wanted = LEVELS } = {}) {
 	const s = state && typeof state === "object" ? state : {};
+	const levels = [...new Set((Array.isArray(wanted) ? wanted : LEVELS).filter((l) => typeof l === "number" && l > 0 && l <= 100))].sort((a, b) => a - b);
 	const fired = [];
 	let confirm = false;
 	for (const r of Array.isArray(readings) ? readings : []) {
@@ -39,7 +42,8 @@ export function stepAlerts(state, readings, { now, canFire = true } = {}) {
 		e.below ??= {};
 		e.sent ??= {};
 		e.seen = now;
-		for (const level of LEVELS) {
+		for (const m of [e.below, e.sent]) for (const k of Object.keys(m)) if (!levels.includes(Number(k))) delete m[k];
+		for (const level of levels) {
 			if (rem >= level) {
 				delete e.below[level];
 				if (e.sent[level] !== undefined && rem >= level + REARM) delete e.sent[level];
@@ -55,10 +59,10 @@ export function stepAlerts(state, readings, { now, canFire = true } = {}) {
 				confirm ||= canFire;
 				continue;
 			}
-			fired.push({ key, agent: r.agent, source: r.source ?? "", window: r.window, level, remainingPercent: rem, ...(r.resetAt ? { resetAt: r.resetAt } : {}), firstBelow: e.below[level] });
+			fired.push({ key, agent: r.agent, source: r.source ?? "", window: r.window, level, remainingPercent: rem, ...(r.resetAt ? { resetAt: r.resetAt } : {}), firstBelow: e.below[level], firedAt: now });
 			e.sent[level] = now;
 			delete e.below[level];
-			for (const higher of LEVELS) if (higher > level && e.sent[higher] === undefined) { e.sent[higher] = now; delete e.below[higher]; }
+			for (const higher of levels) if (higher > level && e.sent[higher] === undefined) { e.sent[higher] = now; delete e.below[higher]; }
 		}
 	}
 	for (const [k, e] of Object.entries(s)) if (!(now - (e?.seen ?? 0) < FORGET_MS)) delete s[k];
@@ -69,8 +73,8 @@ export function stepAlerts(state, readings, { now, canFire = true } = {}) {
 export function unfire(state, fired) {
 	for (const f of fired ?? []) {
 		const e = state?.[f.key];
-		if (!e) continue;
-		for (const level of LEVELS) if (level >= f.level) delete e.sent[level];
+		if (!e || e.sent[f.level] !== f.firedAt) continue;
+		for (const [level, at] of Object.entries(e.sent)) if (Number(level) >= f.level && at === f.firedAt) delete e.sent[level];
 		e.below[f.level] = f.firstBelow ?? 0;
 	}
 	return state;

@@ -18,6 +18,7 @@
  */
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
+import { unavailable } from "./run-json.js";
 
 export const CLAUDE_TIMEOUT_MS = 30_000;
 export const CLAUDE_ARGS = Object.freeze(["-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config"]);
@@ -85,8 +86,35 @@ export function usageReportFrom(output) {
 	return null;
 }
 
+/** T-387: a transcript without a report → `api-key-login` when its init names a key as the login, else null. */
+export function claudeReasonFrom(output) {
+	for (const line of String(output ?? "").split("\n")) {
+		const t = line.trim();
+		if (!t.startsWith("{")) continue;
+		let m;
+		try { m = JSON.parse(t); } catch { continue; }
+		if (m?.type === "system" && typeof m.apiKeySource === "string") return m.apiKeySource !== "none" ? unavailable("api-key-login") : null;
+	}
+	return null;
+}
+
+/** Which kinds of lines a transcript had ("system,assistant,result"), for the log: it ran and reported no allowance. */
+export function claudeShapeOf(output) {
+	const kinds = [];
+	for (const line of String(output ?? "").split("\n")) {
+		const t = line.trim();
+		if (!t.startsWith("{")) continue;
+		try {
+			const k = JSON.parse(t)?.type;
+			if (typeof k === "string" && /^[a-z_]{1,24}$/.test(k) && !kinds.includes(k) && kinds.length < 8) kinds.push(k);
+		} catch { /* not a message */ }
+	}
+	return kinds.length ? `lines: ${kinds.join(",")}` : "no output";
+}
+
 /**
- * Run `claude -p /usage` once. Resolves to the normalized answer or null; never rejects.
+ * Run `claude -p /usage` once. Resolves to the normalized answer, null, or `{ unavailable: reason }` (T-387: not-found,
+ * timeout, api-key-login, failed); never rejects.
  * @param {{ command?:string, spawnImpl?:typeof spawn, timeoutMs?:number, env?:object, cwd?:string }} [opts]
  */
 export function readClaudeQuota({ command = "claude", spawnImpl = spawn, timeoutMs = CLAUDE_TIMEOUT_MS, env = process.env, cwd = homedir() } = {}) {
@@ -101,20 +129,22 @@ export function readClaudeQuota({ command = "claude", spawnImpl = spawn, timeout
 			try { child?.kill("SIGTERM"); } catch { /* gone */ }
 			resolve(value);
 		};
-		const timer = setTimeout(() => finish(null), timeoutMs);
+		const timer = setTimeout(() => finish(unavailable("timeout")), timeoutMs);
 		timer.unref?.();
+		const failed = (err) => finish(unavailable(err?.code === "ENOENT" ? "not-found" : "failed"));
 		try {
 			child = spawnImpl(command, [...CLAUDE_ARGS], { stdio: ["ignore", "pipe", "ignore"], env, cwd, windowsHide: true });
-		} catch {
-			finish(null);
+		} catch (err) {
+			failed(err);
 			return;
 		}
-		child.on("error", () => finish(null));
+		child.on("error", failed);
 		child.stdout.setEncoding?.("utf8");
 		child.stdout.on("data", (chunk) => {
 			out += chunk;
-			if (out.length > MAX_OUTPUT) finish(null);
+			if (out.length > MAX_OUTPUT) finish(unavailable("failed"));
 		});
-		child.on("close", () => finish(normalizeClaudeUsage(usageReportFrom(out))));
+		// It ran and is signed in, yet reported nothing: said as such (owner, 2026-12-25), with the output's shape for the log.
+		child.on("close", (code) => finish(normalizeClaudeUsage(usageReportFrom(out)) ?? claudeReasonFrom(out) ?? unavailable("no-data", `exit ${code}; ${claudeShapeOf(out)}`)));
 	});
 }

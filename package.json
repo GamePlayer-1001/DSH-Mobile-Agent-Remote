@@ -1,6 +1,6 @@
 {
   "name": "@dsh-mobile/mobile-remote",
-  "version": "3.7.0",
+  "version": "3.8.1",
   "description": "DSH Mobile-Agent Remote：把 DeepSeek Harness 变成随身控制台——手机远程发消息派活、看进度、收通知、审批决策、管理会话；配套 Flutter App（Android、iPhone / iPad）",
   "homepage": "https://dsh.claud.ing/",
   "repository": {
@@ -47,7 +47,7 @@
   "license": "MIT",
   "engines": {
     "node": ">=24.9.0",
-    "dsh": ">=0.2.1-rc.2 <0.4.0-0"
+    "dsh": ">=0.2.1-rc.2 <0.5.0-0"
   },
   "dependencies": {
     "@noble/ciphers": "2.4.0",
@@ -55,10 +55,10 @@
     "qrcode": "^1.5.4"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-credentials": ">=0.2.1-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-sandbox-policy": ">=0.2.1-rc.2 <0.4.0",
-    "@deepseek-ai/dsh-scope": ">=0.2.1-rc.2 <0.4.0",
+    "@deepseek-ai/dsh-credentials": ">=0.2.1-rc.2 <0.5.0",
+    "@deepseek-ai/dsh-llm": ">=0.2.1-rc.2 <0.5.0",
+    "@deepseek-ai/dsh-sandbox-policy": ">=0.2.1-rc.2 <0.5.0",
+    "@deepseek-ai/dsh-scope": ">=0.2.1-rc.2 <0.5.0",
     "@deepseek-ai/schemastery": "^3.18.1",
     "dsh-codex-connect": ">=0.1.0-alpha.4.5 <1.0.0-0"
   },
@@ -69,6 +69,9 @@
   },
   "icon": "plugin/assets/plugin-icon.png",
   "bin": {
-    "dsh-mobile-agents": "./plugin/lib/acp/cli.js"
+    "dsh-mobile-agents": "./plugin/lib/acp/cli.js",
+    "dsh-mobile-autostart": "./plugin/lib/autostart-cli.js",
+    "dsh-mobile-pair": "./plugin/lib/pair-cli.js",
+    "dsh-mobile-routes": "./plugin/lib/own-routes-cli.js"
   }
 }

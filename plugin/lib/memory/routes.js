@@ -22,8 +22,12 @@
  *   GET    /api/memory/mutes                   the "stop mentioning X" list
  *   POST   /api/memory/mutes {term}            add a term
  *   DELETE /api/memory/mutes/:id               remove a term (no copy of it is left behind)
+ *
+ * T-344:
+ *   DELETE /api/memory/recovered/:at           the "memory was rebuilt" notice of that time was read and put away
  */
 import { readBody, sendError, sendJson } from "../http-util.js";
+import { isCompanionScope } from "./companion-scope.js";
 import { MAX_MUTE_TERM, normalizeScope } from "./store.js";
 
 const MAX_TEXT = 4000;
@@ -158,6 +162,17 @@ export function createMemoryRoutes({ store, wipe = () => 0, onDeleteAll = () => 
       return;
     }
 
+    const recoveredMatch = /^\/memory\/recovered\/(\d+)$/.exec(rest);
+    if (recoveredMatch) {
+      if (method !== "DELETE") {
+        sendError(res, 405, "method-not-allowed");
+        return;
+      }
+      // Already put away (another phone), or a newer rebuild since: nothing to do, and the next list says which.
+      sendJson(res, 200, { ok: true, dismissed: s.dismissRecovery?.(Number(recoveredMatch[1])) === true });
+      return;
+    }
+
     if (rest === "/memory") {
       if (method === "GET" || method === "HEAD") {
         const mode = normalizeMode(url.searchParams.get("mode"));
@@ -169,7 +184,13 @@ export function createMemoryRoutes({ store, wipe = () => 0, onDeleteAll = () => 
         }
         const items = q ? s.search(q, { mode, limit: 50 }) : s.listVisible(mode);
         if (q) s.markRecalled(items.map((m) => m.id));
-        sendJson(res, 200, { mode, items, total: s.countVisible(mode) });
+        // T-344: `recovered` = the database was damaged and rebuilt from the archive (when, how many, where the damaged
+        // file was kept); `writeError` = archive lines wait for a full disk. Both absent when all is well.
+        // Looking at the page is also a try to write them: the notice ends once the disk has room again.
+        if (s.writeErrorOf?.()) s.flushArchive?.();
+        const recovered = s.recoveryOf?.() ?? undefined;
+        const writeError = s.writeErrorOf?.() ?? undefined;
+        sendJson(res, 200, { mode, items, total: s.countVisible(mode), ...(recovered ? { recovered } : {}), ...(writeError ? { writeError } : {}) });
         return;
       }
       if (method === "POST") {
@@ -234,7 +255,7 @@ export function createMemoryRoutes({ store, wipe = () => 0, onDeleteAll = () => 
       return;
     }
     const id = Number(idMatch[1]);
-    if (!s.get(id)) {
+    if (!s.get(id) || isCompanionScope(s.get(id).scope)) { // T-357: hers go through /companions
       sendError(res, 404, "memory-not-found");
       return;
     }

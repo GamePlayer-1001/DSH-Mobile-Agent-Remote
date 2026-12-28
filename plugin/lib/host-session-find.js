@@ -16,6 +16,7 @@
  *   400 bad-request, 404 session-not-found, 500 session-read-failed.
  */
 import { MAX_QUERY } from "./host-session-search.js";
+import { eventPages, hasPagedRead, indexOfSession } from "./session-pages.js";
 import { sendError, sendJson } from "./http-util.js";
 import { isTimelineRecord, summarizeEvent } from "./timeline.js";
 
@@ -23,25 +24,46 @@ export const MAX_HITS = 200;
 
 const ROLES = { "user/message": "user", "assistant/message": "assistant" };
 
-/** Hits in `events` (oldest first) for `query`; `total` counts every match, `hits` keeps the newest MAX_HITS. */
-export function findInEvents(events, query, max = MAX_HITS) {
+/** An incremental matcher: feed it pages of events (oldest first), then ask for the result. Keeps hits only. */
+export function createFinder(query, max = MAX_HITS) {
 	const needle = query.toLowerCase();
 	const hits = [];
 	let total = 0;
-	for (const event of events) {
-		const role = ROLES[event?.type];
-		if (!role || !Number.isSafeInteger(event.seq) || !isTimelineRecord(event)) continue;
-		let data;
-		try { data = summarizeEvent(event).data; } catch { continue; }
-		// Injected context (plugins, instructions, tools) is shown folded, not as something the person said.
-		if (role === "user" && data?.sourceKind !== undefined && data.sourceKind !== "user") continue;
-		const text = typeof data?.text === "string" ? data.text : "";
-		if (!text.toLowerCase().includes(needle)) continue;
-		total += 1;
-		hits.push({ seq: event.seq, role });
-		if (hits.length > max) hits.shift();
-	}
-	return { total, truncated: total > hits.length, hits };
+	return {
+		add(events) {
+			for (const event of events) {
+				const role = ROLES[event?.type];
+				if (!role || !Number.isSafeInteger(event.seq) || !isTimelineRecord(event)) continue;
+				let data;
+				try { data = summarizeEvent(event).data; } catch { continue; }
+				// Injected context (plugins, instructions, tools) is shown folded, not as something the person said.
+				if (role === "user" && data?.sourceKind !== undefined && data.sourceKind !== "user") continue;
+				const text = typeof data?.text === "string" ? data.text : "";
+				if (!text.toLowerCase().includes(needle)) continue;
+				total += 1;
+				hits.push({ seq: event.seq, role });
+				if (hits.length > max) hits.shift();
+			}
+		},
+		result: () => ({ total, truncated: total > hits.length, hits }),
+	};
+}
+
+/** Hits in `events` (oldest first) for `query`; `total` counts every match, `hits` keeps the newest MAX_HITS. */
+export function findInEvents(events, query, max = MAX_HITS) {
+	const finder = createFinder(query, max);
+	finder.add(events);
+	return finder.result();
+}
+
+/** Search a dormant session page by page: only message rows are read, one page on the heap at a time. */
+export async function findInDormantSession(svc, sessionId, query) {
+	const all = await indexOfSession(svc, sessionId);
+	if (!all.length) throw Object.assign(new Error("empty index"), { code: "empty-index" }); // unknown session: whole-log path classifies
+	const index = all.filter((r) => ROLES[r.type]);
+	const finder = createFinder(query);
+	for await (const page of eventPages(svc, sessionId, { rows: index })) finder.add(page);
+	return finder.result();
 }
 
 export function createSessionFindRoute({ sessions, query, eventsOf, loadDormantSession, logger }) {
@@ -59,6 +81,15 @@ export function createSessionFindRoute({ sessions, query, eventsOf, loadDormantS
 		let degraded = false;
 		if (!events) {
 			const svc = query();
+			if (hasPagedRead(svc)) {
+				try {
+					const found = await findInDormantSession(svc, sessionId, q);
+					sendJson(res, 200, { ok: true, sessionId, query: q, ...found });
+					return true;
+				} catch (err) {
+					logger?.warn?.(`mobile-remote: paged session find ${sessionId}: ${err?.code ?? "unreadable"}; reading the whole log`);
+				}
+			}
 			if (svc?.readSession) {
 				const loaded = await loadDormantSession(svc, sessionId);
 				if (loaded.ok) {

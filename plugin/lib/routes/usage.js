@@ -135,6 +135,59 @@ export async function handleUsageRoutes(deps, req, res, url, rest, method, miss)
 		return;
 	}
 
+	// ── T-184 option 3: the magpie switch (off by default); GET reads it, POST {enabled} sets it ──
+	if (rest === "/quota/magpie") {
+		if (!deps.quota?.enabled || typeof deps.quota.setMagpie !== "function") return error(res, 404, "not-found");
+		if (method !== "GET") {
+			if (requirePost(method, res)) return;
+			const body = await readJson(req, res);
+			if (body === undefined) return;
+			if (typeof body?.enabled !== "boolean") return error(res, 400, "bad-request", "enabled must be true or false");
+			sendJson(res, 200, { ok: true, ...deps.quota.setMagpie(body.enabled) });
+			return;
+		}
+		sendJson(res, 200, { ok: true, ...deps.quota.magpie() });
+		return;
+	}
+
+	// ── T-258 (D100): the account switch. POST {platform, id}; the computer's own setting must be on (else 403), the agent
+	// must have no running turn (409). GET lists the recent switches (the app's activity list). Never a lock-screen,
+	// watch or push route: only the app's own request reaches this. ──
+	if (rest === "/quota/switch") {
+		if (!deps.quota?.enabled || typeof deps.quota.switchAccount !== "function") return error(res, 404, "not-found");
+		if (requirePost(method, res)) return;
+		const body = await readJson(req, res);
+		if (body === undefined) return;
+		if (typeof body?.platform !== "string" || typeof body?.id !== "string") return error(res, 400, "bad-request", "platform and id are required");
+		const out = await deps.quota.switchAccount({ platform: body.platform, id: body.id });
+		if (!out.ok) return error(res, out.status, out.code);
+		sendJson(res, 200, out);
+		return;
+	}
+	if (rest === "/quota/switches") {
+		if (requireGet(method, res)) return;
+		const body = deps.quota?.switches?.();
+		if (!body) return error(res, 404, "not-found");
+		sendJson(res, 200, { ok: true, ...body });
+		return;
+	}
+
+	// ── T-230: the quota alert settings; GET reads them, POST merges a patch (levels, early, drop, dropPoints, dropMinutes, idle) ──
+	if (rest === "/quota/alerts") {
+		if (!deps.quota?.enabled || typeof deps.quota.setAlertPrefs !== "function") return error(res, 404, "not-found");
+		if (method !== "GET") {
+			if (requirePost(method, res)) return;
+			const body = await readJson(req, res);
+			if (body === undefined) return;
+			const prefs = deps.quota.setAlertPrefs(body);
+			if (!prefs) return error(res, 400, "bad-request", "levels: up to 2 whole numbers 1-50; dropPoints 5-80; dropMinutes 10-240; early, drop, idle: true or false");
+			sendJson(res, 200, { ok: true, prefs });
+			return;
+		}
+		sendJson(res, 200, { ok: true, prefs: deps.quota.alertPrefs() });
+		return;
+	}
+
 	// ── T-135 token history by day, agent and model (lib/usage-history.js); only while `usageHistory.enabled` ──
 	if (rest === "/usage/history") {
 		if (requireGet(method, res)) return;

@@ -20,7 +20,9 @@
  *
  * Routes: `GET /api/file-mentions?sessionId=&q=` (DSH, lib/routes/files.js) and
  * `GET /api/agents/file-mentions?sessionId=&q=[&cwd=]` (lib/acp/hub.js), both answering
- * `{ ok, items: [{ path, kind: "file" | "directory" }] }`.
+ * `{ ok, items: [{ path, kind: "file" | "directory" }] }`, plus `skipped: <n>` when that many folders could not be
+ * read, so the list may be incomplete (T-326's field). DSH's service leaves such folders out without saying so; the
+ * count then comes from this module's own look at the folder (T-356).
  */
 import { lstatSync, statSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
@@ -85,16 +87,20 @@ export function rank(candidates, query, limit = MAX_RESULTS) {
 	return scored.slice(0, limit).map(([, c]) => c);
 }
 
-async function entriesOf(dir) {
+/** Gone (or not a folder) is not a gap in the results; no permission, or any other failure, is. */
+const unreadable = (err) => err?.code !== "ENOENT" && err?.code !== "ENOTDIR";
+
+async function entriesOf(dir, onUnreadable) {
 	try {
 		return (await readdir(dir, { withFileTypes: true })).sort((a, b) => cmp(a.name, b.name));
-	} catch {
+	} catch (err) {
+		if (unreadable(err)) onUnreadable?.();
 		return [];
 	}
 }
 
 /** Folder query (`src/`, `src/ma`, or empty): that folder, live. Links are never followed or offered. */
-async function listFolder(root, query) {
+async function listFolder(root, query, onSkipped) {
 	const slash = query.lastIndexOf("/");
 	const shown = slash < 0 ? "" : query.slice(0, slash + 1);
 	const fragment = slash < 0 ? query : query.slice(slash + 1);
@@ -108,12 +114,13 @@ async function listFolder(root, query) {
 		try {
 			const st = await lstat(current);
 			if (st.isSymbolicLink() || !st.isDirectory()) return [];
-		} catch {
+		} catch (err) {
+			if (unreadable(err)) onSkipped?.(shown.slice(0, -1));
 			return [];
 		}
 	}
 	const out = [];
-	for (const e of await entriesOf(abs)) {
+	for (const e of await entriesOf(abs, () => onSkipped?.(shown.slice(0, -1)))) {
 		if (e.name.startsWith(".") && !fragment.startsWith(".")) continue;
 		if (e.isDirectory() && !EXCLUDED.has(e.name)) out.push({ path: `${shown}${e.name}`, kind: "directory" });
 		else if (e.isFile()) out.push({ path: `${shown}${e.name}`, kind: "file" });
@@ -123,14 +130,17 @@ async function listFolder(root, query) {
 
 const indexes = new Map();
 
-/** One breadth-first walk of `root`: at most `maxEntries` entries and `budgetMs`; links are not followed. */
-export async function walkFolder(root, { maxEntries = MAX_ENTRIES, budgetMs = WALK_BUDGET_MS, now = Date.now } = {}) {
+/**
+ * One breadth-first walk of `root`: at most `maxEntries` entries and `budgetMs`; links are not followed.
+ * `onSkipped(rel)` is called for each folder that could not be read.
+ */
+export async function walkFolder(root, { maxEntries = MAX_ENTRIES, budgetMs = WALK_BUDGET_MS, now = Date.now, onSkipped } = {}) {
 	const deadline = now() + budgetMs;
 	const out = [];
 	const queue = [["", root]];
 	for (let i = 0; i < queue.length && out.length < maxEntries && now() < deadline; i++) {
 		const [rel, abs] = queue[i];
-		for (const e of await entriesOf(abs)) {
+		for (const e of await entriesOf(abs, () => onSkipped?.(rel))) {
 			const path = rel === "" ? e.name : `${rel}/${e.name}`;
 			if (e.isDirectory()) {
 				if (EXCLUDED.has(e.name)) continue;
@@ -143,20 +153,31 @@ export async function walkFolder(root, { maxEntries = MAX_ENTRIES, budgetMs = WA
 	return out;
 }
 
-/** Candidates for `query` in the folder `root` (absolute); no protection check here (see `keepUnprotected`). */
-export async function searchFolder(root, query, opts = {}) {
+/** `searchFolder` plus the folders (relative to `root`) that could not be read and would have been shown. */
+async function search(root, query, opts = {}) {
 	const q = cleanQuery(query);
-	if (q === "" || q.includes("/")) return listFolder(root, q);
+	const hidden = q.startsWith(".") || q.includes("/.");
+	const shown = (rel) => hidden || !rel.split("/").some((s) => s.startsWith("."));
+	if (q === "" || q.includes("/")) {
+		const skipped = [];
+		const items = await listFolder(root, q, (rel) => skipped.push(rel));
+		return { items, skipped: skipped.filter(shown) };
+	}
 	let entry = indexes.get(root);
 	if (!entry || Date.now() - entry.at > INDEX_TTL_MS) {
-		entry = { at: Date.now(), list: walkFolder(root, opts) };
+		const skipped = [];
+		entry = { at: Date.now(), skipped, list: walkFolder(root, { ...opts, onSkipped: (rel) => skipped.push(rel) }) };
 		indexes.delete(root);
 		indexes.set(root, entry);
 		while (indexes.size > MAX_INDEXES) indexes.delete(indexes.keys().next().value);
 	}
 	const all = await entry.list;
-	const hidden = q.startsWith(".") || q.includes("/.");
-	return rank(hidden ? all : all.filter((c) => !c.path.split("/").some((s) => s.startsWith("."))), q);
+	return { items: rank(hidden ? all : all.filter((c) => shown(c.path)), q), skipped: entry.skipped.filter(shown) };
+}
+
+/** Candidates for `query` in the folder `root` (absolute); no protection check here (see `keepUnprotected`). */
+export async function searchFolder(root, query, opts = {}) {
+	return (await search(root, query, opts)).items;
 }
 
 /** Forget cached walks (tests, and a session whose folder changed). */
@@ -197,31 +218,51 @@ export function keepUnprotected(root, candidates, roots = protectedRoots()) {
 
 /**
  * DSH session: the host's own `fileReferences` when it has one, else the plugin's search over the session folder.
- * @returns {Promise<{ items: {path: string, kind: string}[] } | { error: string, status: number }>}
+ * @returns {Promise<{ items: {path: string, kind: string}[], skipped?: number } | { error: string, status: number }>}
  */
-export async function dshFileMentions(ctx, agent, query, { timeoutMs = 4000 } = {}) {
+export async function dshFileMentions(ctx, agent, query, { timeoutMs = 4000, countWaitMs = 300 } = {}) {
 	const cwd = agent?.session?.header?.cwd;
 	if (typeof cwd !== "string" || !isAbsolute(cwd)) return { status: 404, error: "workspace-not-found" };
 	if (isProtectedPath(cwd)) return { status: 403, error: "path-protected" };
 	const q = cleanQuery(query);
 	const service = ctx.get("fileReferences");
 	let found;
+	let skipped = 0;
 	if (typeof service?.list === "function") {
+		const own = search(cwd, q).then((r) => r.skipped.length, () => 0);
 		try {
 			found = await service.list(agent, q, AbortSignal.timeout(timeoutMs));
+			if (Array.isArray(found)) skipped = await within(own, countWaitMs, 0);
 		} catch (err) {
 			ctx.logger?.warn?.(`mobile-remote: @ file search failed: ${err?.message ?? err}`);
 		}
 	}
-	if (!Array.isArray(found)) found = await searchFolder(cwd, q);
-	return { items: keepUnprotected(cwd, found) };
+	if (!Array.isArray(found)) {
+		const own = await search(cwd, q);
+		found = own.items;
+		skipped = own.skipped.length;
+	}
+	return { items: keepUnprotected(cwd, found), ...(skipped ? { skipped } : {}) };
+}
+
+/** `promise`, or `late` after `ms`: a big folder's count must not hold the list up (the walk is kept for the next key). */
+async function within(promise, ms, late) {
+	let timer;
+	const timeout = new Promise((done) => { timer = setTimeout(done, ms, late); });
+	try {
+		return await Promise.race([promise, timeout]);
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 /** Agent Hub session folder search (no host service: the agent is not DSH's). */
 export async function folderFileMentions(cwd, query) {
 	if (typeof cwd !== "string" || !isAbsolute(cwd)) return { status: 400, error: "bad-request" };
 	if (isProtectedPath(cwd)) return { status: 403, error: "path-protected" };
-	return { items: keepUnprotected(cwd, await searchFolder(cwd, query)) };
+	const found = await search(cwd, query);
+	const skipped = found.skipped.length;
+	return { items: keepUnprotected(cwd, found.items), ...(skipped ? { skipped } : {}) };
 }
 
 /** The `@` references in a message, in DSH's grammar: `@path` or `@"path"` at the start or after whitespace. */

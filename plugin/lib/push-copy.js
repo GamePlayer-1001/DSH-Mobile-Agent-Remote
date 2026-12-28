@@ -3,18 +3,18 @@
  *
  * The plugin writes the text of every push (the sealed phone push of lib/phone-push.js, and the PC-side channels
  * of lib/push.js), so it has to know the phone's language: the app sends its language tag (`L10n.lang`, one of the
- * 10 below) with `POST /api/push/register` as `lang`. An older app sends none: that phone gets this computer's
+ * 14 below) with `POST /api/push/register` as `lang`. An older app sends none: that phone gets this computer's
  * language, else English. An older plugin ignores the field, so a new app keeps the old (Chinese) text there.
  *
  * Why here and not the Live Activity way (the phone sending its own translated labels, lib/live-activity.js):
- * older plugins refuse a registration body over 8 KiB (413), and 10 languages of templated lines would not fit
+ * older plugins refuse a registration body over 8 KiB (413), and 14 languages of templated lines would not fit
  * beside the key; the bodies are also built from several parts (kind, detail, summary), not one label each.
  *
  * Simplified Chinese is the text the plugin always wrote (lib/notify-copy.js); a test keeps the two equal.
  * Plain text only: no emoji, no subscription claims.
  */
 
-export const PUSH_LANGS = Object.freeze(["zh-Hans", "zh-Hant", "en-US", "en-GB", "ja", "ko", "es", "de", "ru", "vi"]);
+export const PUSH_LANGS = Object.freeze(["zh-Hans", "zh-Hant", "en-US", "en-GB", "ja", "ko", "es", "fr", "it", "de", "ru", "tr", "vi", "th"]); // T-254: +fr, it, tr, th
 
 /** Any language tag (the app's own, a system locale such as `zh_TW.UTF-8`) → one of PUSH_LANGS, or null. */
 export function pushLang(tag) {
@@ -24,7 +24,7 @@ export function pushLang(tag) {
 	const rest = parts.slice(1).map((p) => p.toLowerCase());
 	if (lang === "zh") return rest.some((p) => p === "hant" || p === "tw" || p === "hk" || p === "mo") ? "zh-Hant" : "zh-Hans";
 	if (lang === "en") return rest.includes("gb") ? "en-GB" : "en-US";
-	return ["ja", "ko", "es", "de", "ru", "vi"].includes(lang) ? lang : null;
+	return ["ja", "ko", "es", "fr", "it", "de", "ru", "tr", "vi", "th"].includes(lang) ? lang : null;
 }
 
 /** This computer's language: LC_ALL / LC_MESSAGES / LANG, else the runtime's locale. */
@@ -51,13 +51,13 @@ const EN = {
 		balance: ["The balance is below your threshold.", "Work may stop if it carries on.", "{0}", "To top up, go to the DeepSeek console."],
 		reminder: ["Something is still open.", "The details are in the app.", "{0}", "Have a look when it suits you; no rush."],
 		break: ["You have been working for over 2 hours.", "Get up and move for a few minutes before you carry on.", "", "If you don't need this reminder, turn it off in settings."],
-		stalled: ["It seems stuck.", "No new output for a while.", "{0}", "Open the app to check, or stop it and try again."],
+		stalled: ["It seems stuck.", "No new output for a while.", "{0}", "Open the app to nudge it, or have another agent take a read-only look."],
 	},
 	detail: {
 		approval: "Approval request: {0} needs permission", tool: "a tool", waiting: "The agent is waiting for your answer",
 		done: "Task completed (turn {0})", doneCut: "Task completed (turn {0}, cut off at max-tokens)", failedTurn: "Task failed (turn {0})",
 		cancelled: "Task cancelled (turn {0})", failedWith: "Task failed: {0}", files: "{0} files changed", checksFailed: "{0} checks failed",
-		checksUnknown: "{0} checks unclear", checksPassed: "checks passed", sep: ", ", colon: ": ", stalled: "No new output for {0} minutes",
+		checksUnknown: "{0} checks unclear", checksPassed: "checks passed", sep: ", ", colon: ": ", stalled: "No new output for {0} minutes", stalledRepeat: "The same error has come up {0} times", stalledOverdue: "Running for {0} minutes, far longer than usual", stalledOneTurn: "Stopped after one turn with work left",
 	},
 	wrist: {
 		notSentTitle: "Watch message not sent",
@@ -85,13 +85,13 @@ export const PUSH_TEXT = {
 			balance: ["余额低于你设的线。", "继续跑下去可能中断。", "{0}", "要补额度的话，去 DeepSeek 控制台充值。"],
 			reminder: ["有个事没结。", "细节在 App 里，点开就能看到。", "{0}", "方便的时候看一眼就行，不急。"],
 			break: ["已经连续工作超过 2 小时。", "可以起来活动几分钟再继续。", "", "不需要这个提醒的话，可以在设置里关掉。"],
-			stalled: ["好像卡住了。", "一段时间没有新输出。", "{0}", "打开 App 看看，或者让它停下重来。"],
+			stalled: ["好像卡住了。", "一段时间没有新输出。", "{0}", "打开 App，可以提醒它，或者换一个 agent 只读看一眼。"],
 		},
 		detail: {
 			approval: "审批请求：{0} 需要授权", tool: "工具", waiting: "agent 正在等待你的回答",
 			done: "任务完成（轮次 {0}）", doneCut: "任务完成（轮次 {0}，max-tokens 截断）", failedTurn: "任务失败（轮次 {0}）",
 			cancelled: "任务已取消（轮次 {0}）", failedWith: "任务失败：{0}", files: "{0} 个文件改动", checksFailed: "{0} 项检查未通过",
-			checksUnknown: "{0} 项检查结果不明", checksPassed: "检查通过", sep: "，", colon: "：", stalled: "已有 {0} 分钟没有新输出",
+			checksUnknown: "{0} 项检查结果不明", checksPassed: "检查通过", sep: "，", colon: "：", stalled: "已有 {0} 分钟没有新输出", stalledRepeat: "同一个错误已出现 {0} 次", stalledOverdue: "已运行 {0} 分钟，远超平时用时", stalledOneTurn: "一轮就停了，活还没做完",
 		},
 		wrist: {
 			notSentTitle: "手表上的消息没有发出",
@@ -113,13 +113,13 @@ export const PUSH_TEXT = {
 			balance: ["餘額低於你設的線。", "繼續跑下去可能中斷。", "{0}", "要補額度的話，去 DeepSeek 控制台儲值。"],
 			reminder: ["有個事沒結。", "細節在 App 裡，點開就能看到。", "{0}", "方便的時候看一眼就行，不急。"],
 			break: ["已經連續工作超過 2 小時。", "可以起來活動幾分鐘再繼續。", "", "不需要這個提醒的話，可以在設定裡關掉。"],
-			stalled: ["好像卡住了。", "一段時間沒有新輸出。", "{0}", "打開 App 看看，或者讓它停下重來。"],
+			stalled: ["好像卡住了。", "一段時間沒有新輸出。", "{0}", "打開 App，可以提醒它，或者換一個 agent 唯讀看一眼。"],
 		},
 		detail: {
 			approval: "審批請求：{0} 需要授權", tool: "工具", waiting: "agent 正在等待你的回答",
 			done: "任務完成（輪次 {0}）", doneCut: "任務完成（輪次 {0}，max-tokens 截斷）", failedTurn: "任務失敗（輪次 {0}）",
 			cancelled: "任務已取消（輪次 {0}）", failedWith: "任務失敗：{0}", files: "{0} 個檔案改動", checksFailed: "{0} 項檢查未通過",
-			checksUnknown: "{0} 項檢查結果不明", checksPassed: "檢查通過", sep: "，", colon: "：", stalled: "已有 {0} 分鐘沒有新輸出",
+			checksUnknown: "{0} 項檢查結果不明", checksPassed: "檢查通過", sep: "，", colon: "：", stalled: "已有 {0} 分鐘沒有新輸出", stalledRepeat: "同一個錯誤已出現 {0} 次", stalledOverdue: "已執行 {0} 分鐘，遠超平時用時", stalledOneTurn: "一輪就停了，活還沒做完",
 		},
 		wrist: {
 			notSentTitle: "手錶上的訊息沒有發出",
@@ -143,13 +143,13 @@ export const PUSH_TEXT = {
 			balance: ["残高が設定したしきい値を下回りました。", "このままだと途中で止まる可能性があります。", "{0}", "チャージは DeepSeek コンソールから行えます。"],
 			reminder: ["未解決の件があります。", "詳細はアプリで確認できます。", "{0}", "都合のよいときに確認してください。急ぎではありません。"],
 			break: ["2 時間以上続けて作業しています。", "数分ほど体を動かしてから続けましょう。", "", "このリマインダーが不要なら、設定でオフにできます。"],
-			stalled: ["止まっているようです。", "しばらく新しい出力がありません。", "{0}", "アプリで確認するか、停止してやり直してください。"],
+			stalled: ["止まっているようです。", "しばらく新しい出力がありません。", "{0}", "アプリで声をかけるか、別のエージェントに読み取り専用で見てもらえます。"],
 		},
 		detail: {
 			approval: "承認リクエスト：{0} に許可が必要です", tool: "ツール", waiting: "エージェントがあなたの回答を待っています",
 			done: "タスク完了（ターン {0}）", doneCut: "タスク完了（ターン {0}、max-tokens で打ち切り）", failedTurn: "タスク失敗（ターン {0}）",
 			cancelled: "タスクをキャンセルしました（ターン {0}）", failedWith: "タスク失敗：{0}", files: "{0} 件のファイル変更", checksFailed: "{0} 件のチェックが不合格",
-			checksUnknown: "{0} 件のチェック結果が不明", checksPassed: "チェック合格", sep: "、", colon: "：", stalled: "{0} 分間新しい出力がありません",
+			checksUnknown: "{0} 件のチェック結果が不明", checksPassed: "チェック合格", sep: "、", colon: "：", stalled: "{0} 分間新しい出力がありません", stalledRepeat: "同じエラーが {0} 回出ています", stalledOverdue: "{0} 分間実行中で、いつもよりずっと長くかかっています", stalledOneTurn: "1 ターンで止まり、作業が残っています",
 		},
 		wrist: {
 			notSentTitle: "ウォッチのメッセージは送信されませんでした",
@@ -171,13 +171,13 @@ export const PUSH_TEXT = {
 			balance: ["잔액이 설정한 기준보다 낮습니다.", "계속하면 중간에 멈출 수 있습니다.", "{0}", "충전하려면 DeepSeek 콘솔로 가세요."],
 			reminder: ["아직 끝나지 않은 일이 있습니다.", "자세한 내용은 앱에서 볼 수 있습니다.", "{0}", "편할 때 확인하세요. 급하지 않습니다."],
 			break: ["2시간 넘게 연속으로 작업했습니다.", "몇 분 정도 몸을 움직인 뒤 계속하세요.", "", "이 알림이 필요 없으면 설정에서 끌 수 있습니다."],
-			stalled: ["멈춘 것 같습니다.", "한동안 새 출력이 없습니다.", "{0}", "앱에서 확인하거나 중지한 뒤 다시 시도하세요."],
+			stalled: ["멈춘 것 같습니다.", "한동안 새 출력이 없습니다.", "{0}", "앱에서 다시 알려 주거나, 다른 에이전트에게 읽기 전용으로 살펴보게 할 수 있습니다."],
 		},
 		detail: {
 			approval: "승인 요청: {0}에 권한이 필요합니다", tool: "도구", waiting: "에이전트가 답변을 기다리고 있습니다",
 			done: "작업 완료(턴 {0})", doneCut: "작업 완료(턴 {0}, max-tokens에서 잘림)", failedTurn: "작업 실패(턴 {0})",
 			cancelled: "작업 취소됨(턴 {0})", failedWith: "작업 실패: {0}", files: "파일 {0}개 변경", checksFailed: "검사 {0}개 실패",
-			checksUnknown: "검사 {0}개 결과 불명", checksPassed: "검사 통과", sep: ", ", colon: ": ", stalled: "{0}분 동안 새 출력이 없습니다",
+			checksUnknown: "검사 {0}개 결과 불명", checksPassed: "검사 통과", sep: ", ", colon: ": ", stalled: "{0}분 동안 새 출력이 없습니다", stalledRepeat: "같은 오류가 {0}번 나왔습니다", stalledOverdue: "{0}분째 실행 중이며 평소보다 훨씬 깁니다", stalledOneTurn: "한 턴 만에 멈췄고 할 일이 남아 있습니다",
 		},
 		wrist: {
 			notSentTitle: "워치 메시지를 보내지 못했습니다",
@@ -199,13 +199,13 @@ export const PUSH_TEXT = {
 			balance: ["El saldo está por debajo de tu límite.", "Si sigue, el trabajo podría detenerse.", "{0}", "Para recargar, ve a la consola de DeepSeek."],
 			reminder: ["Hay algo pendiente.", "Los detalles están en la app.", "{0}", "Échale un vistazo cuando puedas; no corre prisa."],
 			break: ["Llevas más de 2 horas trabajando sin parar.", "Levántate y muévete unos minutos antes de seguir.", "", "Si no necesitas este recordatorio, desactívalo en los ajustes."],
-			stalled: ["Parece que se ha atascado.", "No hay salida nueva desde hace un rato.", "{0}", "Abre la app para revisarlo, o detenlo y vuelve a intentarlo."],
+			stalled: ["Parece que se ha atascado.", "No hay salida nueva desde hace un rato.", "{0}", "Abre la app para darle un empujón, o para que otro agente eche un vistazo en solo lectura."],
 		},
 		detail: {
 			approval: "Solicitud de aprobación: {0} necesita permiso", tool: "una herramienta", waiting: "El agente espera tu respuesta",
 			done: "Tarea completada (turno {0})", doneCut: "Tarea completada (turno {0}, cortada por max-tokens)", failedTurn: "Tarea fallida (turno {0})",
 			cancelled: "Tarea cancelada (turno {0})", failedWith: "Tarea fallida: {0}", files: "{0} archivos modificados", checksFailed: "{0} comprobaciones fallidas",
-			checksUnknown: "{0} comprobaciones sin resultado claro", checksPassed: "comprobaciones superadas", sep: ", ", colon: ": ", stalled: "Sin salida nueva desde hace {0} minutos",
+			checksUnknown: "{0} comprobaciones sin resultado claro", checksPassed: "comprobaciones superadas", sep: ", ", colon: ": ", stalled: "Sin salida nueva desde hace {0} minutos", stalledRepeat: "El mismo error ha aparecido {0} veces", stalledOverdue: "Lleva {0} minutos en marcha, mucho más de lo habitual", stalledOneTurn: "Se detuvo tras un turno con trabajo pendiente",
 		},
 		wrist: {
 			notSentTitle: "Mensaje del reloj no enviado",
@@ -227,13 +227,13 @@ export const PUSH_TEXT = {
 			balance: ["Das Guthaben liegt unter deinem Grenzwert.", "Wenn es so weiterläuft, kann die Arbeit abbrechen.", "{0}", "Zum Aufladen geh in die DeepSeek-Konsole."],
 			reminder: ["Etwas ist noch offen.", "Die Details stehen in der App.", "{0}", "Sieh nach, wenn es passt; keine Eile."],
 			break: ["Du arbeitest seit über 2 Stunden ohne Pause.", "Steh auf und beweg dich ein paar Minuten, bevor du weitermachst.", "", "Wenn du diese Erinnerung nicht brauchst, schalte sie in den Einstellungen aus."],
-			stalled: ["Es scheint festzuhängen.", "Seit einer Weile keine neue Ausgabe.", "{0}", "Öffne die App, um nachzusehen, oder stoppe es und versuche es erneut."],
+			stalled: ["Es scheint festzuhängen.", "Seit einer Weile keine neue Ausgabe.", "{0}", "Öffne die App, um es anzustoßen, oder lass einen anderen Agenten schreibgeschützt nachsehen."],
 		},
 		detail: {
 			approval: "Freigabeanfrage: {0} braucht eine Berechtigung", tool: "ein Werkzeug", waiting: "Der Agent wartet auf deine Antwort",
 			done: "Aufgabe erledigt (Runde {0})", doneCut: "Aufgabe erledigt (Runde {0}, bei max-tokens abgeschnitten)", failedTurn: "Aufgabe fehlgeschlagen (Runde {0})",
 			cancelled: "Aufgabe abgebrochen (Runde {0})", failedWith: "Aufgabe fehlgeschlagen: {0}", files: "{0} Dateien geändert", checksFailed: "{0} Prüfungen fehlgeschlagen",
-			checksUnknown: "{0} Prüfungen unklar", checksPassed: "Prüfungen bestanden", sep: ", ", colon: ": ", stalled: "Seit {0} Minuten keine neue Ausgabe",
+			checksUnknown: "{0} Prüfungen unklar", checksPassed: "Prüfungen bestanden", sep: ", ", colon: ": ", stalled: "Seit {0} Minuten keine neue Ausgabe", stalledRepeat: "Derselbe Fehler kam {0}-mal", stalledOverdue: "Läuft seit {0} Minuten, viel länger als sonst", stalledOneTurn: "Nach einer Runde gestoppt, obwohl noch Arbeit offen ist",
 		},
 		wrist: {
 			notSentTitle: "Uhr-Nachricht nicht gesendet",
@@ -255,13 +255,13 @@ export const PUSH_TEXT = {
 			balance: ["Баланс ниже заданного порога.", "Если продолжить, работа может прерваться.", "{0}", "Пополнить баланс можно в консоли DeepSeek."],
 			reminder: ["Есть незакрытое дело.", "Подробности в приложении.", "{0}", "Посмотрите, когда будет удобно; это не срочно."],
 			break: ["Вы работаете без перерыва больше 2 часов.", "Встаньте и разомнитесь несколько минут, потом продолжайте.", "", "Если это напоминание не нужно, отключите его в настройках."],
-			stalled: ["Похоже, работа зависла.", "Нового вывода давно нет.", "{0}", "Откройте приложение и проверьте, или остановите и запустите заново."],
+			stalled: ["Похоже, работа зависла.", "Нового вывода давно нет.", "{0}", "Откройте приложение, чтобы напомнить ему, или дайте другому агенту посмотреть в режиме только для чтения."],
 		},
 		detail: {
 			approval: "Запрос на одобрение: для {0} нужно разрешение", tool: "инструмента", waiting: "Агент ждёт вашего ответа",
 			done: "Задача выполнена (ход {0})", doneCut: "Задача выполнена (ход {0}, обрезано по max-tokens)", failedTurn: "Задача не выполнена (ход {0})",
 			cancelled: "Задача отменена (ход {0})", failedWith: "Задача не выполнена: {0}", files: "Изменено файлов: {0}", checksFailed: "Не пройдено проверок: {0}",
-			checksUnknown: "Проверок с неясным итогом: {0}", checksPassed: "проверки пройдены", sep: ", ", colon: ": ", stalled: "Нет нового вывода уже {0} мин.",
+			checksUnknown: "Проверок с неясным итогом: {0}", checksPassed: "проверки пройдены", sep: ", ", colon: ": ", stalled: "Нет нового вывода уже {0} мин.", stalledRepeat: "Одна и та же ошибка повторилась {0} раз", stalledOverdue: "Работает уже {0} минут, намного дольше обычного", stalledOneTurn: "Остановился после одного хода, хотя работа не закончена",
 		},
 		wrist: {
 			notSentTitle: "Сообщение с часов не отправлено",
@@ -283,13 +283,13 @@ export const PUSH_TEXT = {
 			balance: ["Số dư thấp hơn mức bạn đặt.", "Nếu chạy tiếp có thể bị gián đoạn.", "{0}", "Muốn nạp thêm, hãy vào bảng điều khiển DeepSeek."],
 			reminder: ["Còn một việc chưa xong.", "Chi tiết có trong ứng dụng.", "{0}", "Xem khi tiện; không gấp."],
 			break: ["Bạn đã làm việc liên tục hơn 2 giờ.", "Hãy đứng dậy vận động vài phút rồi tiếp tục.", "", "Nếu không cần lời nhắc này, bạn có thể tắt trong phần cài đặt."],
-			stalled: ["Có vẻ đã bị treo.", "Một lúc rồi không có đầu ra mới.", "{0}", "Mở ứng dụng để kiểm tra, hoặc dừng lại rồi thử lại."],
+			stalled: ["Có vẻ đã bị treo.", "Một lúc rồi không có đầu ra mới.", "{0}", "Mở ứng dụng để nhắc nó, hoặc để một agent khác xem ở chế độ chỉ đọc."],
 		},
 		detail: {
 			approval: "Yêu cầu phê duyệt: {0} cần được cấp quyền", tool: "công cụ", waiting: "Agent đang chờ câu trả lời của bạn",
 			done: "Đã hoàn thành tác vụ (lượt {0})", doneCut: "Đã hoàn thành tác vụ (lượt {0}, bị cắt ở max-tokens)", failedTurn: "Tác vụ thất bại (lượt {0})",
 			cancelled: "Đã hủy tác vụ (lượt {0})", failedWith: "Tác vụ thất bại: {0}", files: "{0} tệp thay đổi", checksFailed: "{0} kiểm tra không đạt",
-			checksUnknown: "{0} kiểm tra chưa rõ kết quả", checksPassed: "kiểm tra đạt", sep: ", ", colon: ": ", stalled: "Không có đầu ra mới trong {0} phút",
+			checksUnknown: "{0} kiểm tra chưa rõ kết quả", checksPassed: "kiểm tra đạt", sep: ", ", colon: ": ", stalled: "Không có đầu ra mới trong {0} phút", stalledRepeat: "Cùng một lỗi đã xuất hiện {0} lần", stalledOverdue: "Đã chạy {0} phút, lâu hơn nhiều so với thường lệ", stalledOneTurn: "Dừng sau một lượt dù việc vẫn chưa xong",
 		},
 		wrist: {
 			notSentTitle: "Tin nhắn từ đồng hồ chưa được gửi",
@@ -301,6 +301,118 @@ export const PUSH_TEXT = {
 		quota: { title: "Hạn mức sắp hết", line: "{0} · {1}: còn {2}%", next: "Chi tiết và dự báo thời điểm hết có ở trang mức sử dụng.", "5h": "khung 5 giờ", weekly: "khung hằng tuần", monthly: "khung hằng tháng" }, // T-134
 		action: { add_reminder: "Thêm lời nhắc", add_event: "Thêm sự kiện", set_alarm: "Đặt báo thức", set_timer: "Đặt hẹn giờ", open_link: "Mở liên kết", other: "Thao tác trên điện thoại", min: "phút" },
 		risk: { head: "Rủi ro: {0}", "force-push": "đẩy cưỡng bức (force push)", delete: "xóa tệp", secrets: "chạm tới khóa hoặc bí mật", outside: "ghi ra ngoài thư mục dự án", network: "dùng mạng", sep: ", " },
+	},
+	fr: {
+		head: { completed: "Terminé", "needs-answer": "Confirmation requise", failed: "Échec", balance: "Alerte de solde", reminder: "Un point reste en suspens", break: "Plus de 2 heures de travail", stalled: "Semble bloqué" },
+		lines: {
+			completed: ["Terminé.", "Rien ne requiert votre attention.", "À savoir : {0}", "Pas d'étape suivante ; en attente de votre prochaine tâche."],
+			"needs-answer": ["Confirmation requise.", "Il vous attend ici.", "{0}", "Répondez sur votre téléphone pour continuer."],
+			failed: ["L'exécution a échoué.", "Aucune autre information.", "{0}", "Demandez-lui de réessayer, ou consultez d'abord le journal."],
+			balance: ["Le solde est passé sous votre seuil.", "Le travail risque de s'arrêter s'il continue.", "{0}", "Pour recharger, rendez-vous sur la console DeepSeek."],
+			reminder: ["Un point reste en suspens.", "Les détails sont dans l'app.", "{0}", "Jetez-y un œil quand vous voulez ; rien d'urgent."],
+			break: ["Vous travaillez depuis plus de 2 heures.", "Levez-vous et bougez quelques minutes avant de continuer.", "", "Si ce rappel ne vous sert pas, désactivez-le dans les réglages."],
+			stalled: ["Il semble bloqué.", "Aucune nouvelle sortie depuis un moment.", "{0}", "Ouvrez l'app pour le relancer, ou pour qu'un autre agent jette un œil en lecture seule."],
+		},
+		detail: {
+			approval: "Demande d'approbation : {0} demande une autorisation", tool: "un outil", waiting: "L'agent attend votre réponse",
+			done: "Tâche terminée (tour {0})", doneCut: "Tâche terminée (tour {0}, coupée à max-tokens)", failedTurn: "Échec de la tâche (tour {0})",
+			cancelled: "Tâche annulée (tour {0})", failedWith: "Échec de la tâche : {0}", files: "{0} fichiers modifiés", checksFailed: "{0} vérifications en échec",
+			checksUnknown: "{0} vérifications sans résultat clair", checksPassed: "vérifications réussies", sep: ", ", colon: " : ", stalled: "Aucune nouvelle sortie depuis {0} minutes", stalledRepeat: "La même erreur est revenue {0} fois", stalledOverdue: "En cours depuis {0} minutes, bien plus longtemps que d'habitude", stalledOneTurn: "Arrêté après un tour avec du travail restant",
+		},
+		wrist: {
+			notSentTitle: "Message de la montre non envoyé",
+			notSentBody: "La session est terminée, ce message n'a donc pas été envoyé.",
+			failedBody: "Ce message n'a pas pu être remis (la session est peut-être occupée). Ouvrez l'app pour le renvoyer.",
+			severalBody: "Cette question comporte plusieurs parties, une seule réponse ne suffit pas. Ouvrez l'app pour y répondre.",
+		},
+		offline: { title: "Relais DSH déconnecté", body: "Cet ordinateur est déconnecté du relais depuis {0} minutes, votre téléphone ne peut donc pas le joindre. Vérifiez son réseau ou redémarrez DSH avec le dernier plugin." },
+		quota: { title: "Quota bientôt épuisé", line: "{0} · {1} : {2} % restant", next: "Les détails et la prévision d'épuisement sont sur la page d'utilisation.", "5h": "fenêtre de 5 heures", weekly: "fenêtre hebdomadaire", monthly: "fenêtre mensuelle" }, // T-134
+		action: { add_reminder: "Ajouter un rappel", add_event: "Ajouter un événement", set_alarm: "Régler une alarme", set_timer: "Lancer un minuteur", open_link: "Ouvrir le lien", other: "Action sur le téléphone", min: "min" },
+		risk: { head: "Risque : {0}", "force-push": "push forcé", delete: "supprime des fichiers", secrets: "touche des clés ou des secrets", outside: "écrit hors du dossier du projet", network: "utilise le réseau", sep: ", " },
+	},
+	it: {
+		head: { completed: "Fatto", "needs-answer": "Serve la tua conferma", failed: "Non riuscito", balance: "Avviso saldo", reminder: "C'è qualcosa in sospeso", break: "Oltre 2 ore di lavoro", stalled: "Sembra bloccato" },
+		lines: {
+			completed: ["Fatto.", "Non serve nulla da parte tua.", "Da sapere: {0}", "Nessun passo successivo; in attesa del prossimo compito."],
+			"needs-answer": ["Serve la tua conferma.", "Ti sta aspettando qui.", "{0}", "Rispondi dal telefono per continuare."],
+			failed: ["Non è riuscito.", "Nessun'altra informazione.", "{0}", "Chiedigli di riprovare, oppure controlla prima il log."],
+			balance: ["Il saldo è sotto la tua soglia.", "Se continua, il lavoro potrebbe interrompersi.", "{0}", "Per ricaricare, vai alla console DeepSeek."],
+			reminder: ["C'è qualcosa in sospeso.", "I dettagli sono nell'app.", "{0}", "Dai un'occhiata quando puoi; nessuna fretta."],
+			break: ["Lavori da più di 2 ore di fila.", "Alzati e muoviti qualche minuto prima di continuare.", "", "Se non ti serve questo promemoria, disattivalo nelle impostazioni."],
+			stalled: ["Sembra bloccato.", "Nessun nuovo output da un po'.", "{0}", "Apri l'app per sollecitarlo, o per far dare un'occhiata in sola lettura a un altro agente."],
+		},
+		detail: {
+			approval: "Richiesta di approvazione: {0} chiede l'autorizzazione", tool: "uno strumento", waiting: "L'agente aspetta la tua risposta",
+			done: "Attività completata (turno {0})", doneCut: "Attività completata (turno {0}, interrotta a max-tokens)", failedTurn: "Attività non riuscita (turno {0})",
+			cancelled: "Attività annullata (turno {0})", failedWith: "Attività non riuscita: {0}", files: "{0} file modificati", checksFailed: "{0} controlli non superati",
+			checksUnknown: "{0} controlli con esito incerto", checksPassed: "controlli superati", sep: ", ", colon: ": ", stalled: "Nessun nuovo output da {0} minuti", stalledRepeat: "Lo stesso errore si è ripresentato {0} volte", stalledOverdue: "In esecuzione da {0} minuti, molto più del solito", stalledOneTurn: "Si è fermato dopo un turno con lavoro ancora da fare",
+		},
+		wrist: {
+			notSentTitle: "Messaggio dall'orologio non inviato",
+			notSentBody: "La sessione è terminata, quindi questo messaggio non è stato inviato.",
+			failedBody: "Impossibile consegnare questo messaggio (la sessione potrebbe essere occupata). Apri l'app per inviarlo di nuovo.",
+			severalBody: "Questa domanda ha più parti e una sola risposta non basta. Apri l'app per rispondere.",
+		},
+		offline: { title: "Relay DSH disconnesso", body: "Questo computer è scollegato dal relay da {0} minuti, quindi il telefono non può raggiungerlo. Controlla la sua rete o riavvia DSH con il plugin più recente." },
+		quota: { title: "Quota quasi esaurita", line: "{0} · {1}: {2}% rimasto", next: "Dettagli e previsione di esaurimento sono nella pagina di utilizzo.", "5h": "finestra di 5 ore", weekly: "finestra settimanale", monthly: "finestra mensile" }, // T-134
+		action: { add_reminder: "Aggiungi promemoria", add_event: "Aggiungi evento", set_alarm: "Imposta sveglia", set_timer: "Imposta timer", open_link: "Apri link", other: "Azione sul telefono", min: "min" },
+		risk: { head: "Rischio: {0}", "force-push": "push forzato", delete: "elimina file", secrets: "tocca chiavi o segreti", outside: "scrive fuori dalla cartella del progetto", network: "usa la rete", sep: ", " },
+	},
+	tr: {
+		head: { completed: "Tamamlandı", "needs-answer": "Onayınız gerekiyor", failed: "Başarısız", balance: "Bakiye uyarısı", reminder: "Açık bir iş var", break: "2 saatten uzun süredir çalışıyorsunuz", stalled: "Takılmış görünüyor" },
+		lines: {
+			completed: ["Tamamlandı.", "Sizden bir şey gerekmiyor.", "Bilmeniz için: {0}", "Sonraki adım yok; yeni görevinizi bekliyor."],
+			"needs-answer": ["Onayınız gerekiyor.", "Burada sizi bekliyor.", "{0}", "Devam etmek için telefondan yanıtlayın."],
+			failed: ["Başarısız oldu.", "Başka bilgi yok.", "{0}", "Yeniden denemesini isteyin ya da önce günlüğe bakın."],
+			balance: ["Bakiye belirlediğiniz sınırın altında.", "Devam ederse iş yarıda kalabilir.", "{0}", "Yükleme yapmak için DeepSeek konsoluna gidin."],
+			reminder: ["Açık bir iş var.", "Ayrıntılar uygulamada.", "{0}", "Uygun olduğunuzda bir göz atın; acelesi yok."],
+			break: ["2 saatten uzun süredir aralıksız çalışıyorsunuz.", "Devam etmeden önce kalkıp birkaç dakika hareket edin.", "", "Bu hatırlatmaya ihtiyacınız yoksa ayarlardan kapatın."],
+			stalled: ["Takılmış görünüyor.", "Bir süredir yeni çıktı yok.", "{0}", "Uygulamayı açıp onu dürtebilir ya da başka bir ajanın salt okunur bakmasını sağlayabilirsiniz."],
+		},
+		detail: {
+			approval: "Onay isteği: {0} izin istiyor", tool: "bir araç", waiting: "Agent yanıtınızı bekliyor",
+			done: "Görev tamamlandı (tur {0})", doneCut: "Görev tamamlandı (tur {0}, max-tokens ile kesildi)", failedTurn: "Görev başarısız (tur {0})",
+			cancelled: "Görev iptal edildi (tur {0})", failedWith: "Görev başarısız: {0}", files: "{0} dosya değişti", checksFailed: "{0} kontrol başarısız",
+			checksUnknown: "{0} kontrolün sonucu belirsiz", checksPassed: "kontroller geçti", sep: ", ", colon: ": ", stalled: "{0} dakikadır yeni çıktı yok", stalledRepeat: "Aynı hata {0} kez tekrarlandı", stalledOverdue: "{0} dakikadır çalışıyor, her zamankinden çok daha uzun", stalledOneTurn: "Bir turdan sonra durdu, iş hâlâ bitmedi",
+		},
+		wrist: {
+			notSentTitle: "Saatten gelen mesaj gönderilmedi",
+			notSentBody: "Oturum sona erdiği için bu mesaj gönderilmedi.",
+			failedBody: "Bu mesaj iletilemedi (oturum meşgul olabilir). Yeniden göndermek için uygulamayı açın.",
+			severalBody: "Bu sorunun birkaç bölümü var, tek bir yanıt yetmez. Yanıtlamak için uygulamayı açın.",
+		},
+		offline: { title: "DSH aktarıcı bağlantısı kesildi", body: "Bu bilgisayar {0} dakikadır aktarıcıya bağlı değil, bu yüzden telefonunuz ona ulaşamıyor. Ağını kontrol edin ya da DSH'yi en yeni eklentiyle yeniden başlatın." },
+		quota: { title: "Kota azalıyor", line: "{0} · {1}: %{2} kaldı", next: "Ayrıntılar ve bitiş tahmini kullanım sayfasında.", "5h": "5 saatlik pencere", weekly: "haftalık pencere", monthly: "aylık pencere" }, // T-134
+		action: { add_reminder: "Anımsatıcı ekle", add_event: "Etkinlik ekle", set_alarm: "Alarm kur", set_timer: "Zamanlayıcı kur", open_link: "Bağlantıyı aç", other: "Telefon işlemi", min: "dk" },
+		risk: { head: "Risk: {0}", "force-push": "zorla push", delete: "dosya siler", secrets: "anahtarlara veya gizli bilgilere dokunur", outside: "proje klasörünün dışına yazar", network: "ağı kullanır", sep: ", " },
+	},
+	th: {
+		head: { completed: "เสร็จแล้ว", "needs-answer": "รอการยืนยันจากคุณ", failed: "ไม่สำเร็จ", balance: "แจ้งเตือนยอดเงิน", reminder: "ยังมีเรื่องค้างอยู่", break: "ทำงานมาเกิน 2 ชั่วโมงแล้ว", stalled: "ดูเหมือนค้างอยู่" },
+		lines: {
+			completed: ["เสร็จแล้ว", "ไม่มีอะไรต้องให้คุณจัดการ", "ควรทราบ: {0}", "ไม่มีขั้นตอนถัดไป รองานใหม่จากคุณ"],
+			"needs-answer": ["รอการยืนยันจากคุณ", "กำลังรอคุณอยู่ตรงนี้", "{0}", "ตอบจากโทรศัพท์เพื่อทำต่อ"],
+			failed: ["ทำงานไม่สำเร็จ", "ไม่มีข้อมูลเพิ่มเติม", "{0}", "ให้ลองใหม่ หรือดูบันทึกก่อน"],
+			balance: ["ยอดเงินต่ำกว่าเกณฑ์ที่คุณตั้งไว้", "หากทำงานต่ออาจหยุดกลางคัน", "{0}", "เติมเงินได้ที่คอนโซล DeepSeek"],
+			reminder: ["ยังมีเรื่องค้างอยู่", "รายละเอียดอยู่ในแอป", "{0}", "ดูเมื่อสะดวก ไม่รีบ"],
+			break: ["คุณทำงานต่อเนื่องมาเกิน 2 ชั่วโมงแล้ว", "ลุกขึ้นขยับร่างกายสักครู่ก่อนทำต่อ", "", "หากไม่ต้องการการเตือนนี้ ปิดได้ในการตั้งค่า"],
+			stalled: ["ดูเหมือนค้างอยู่", "ไม่มีเอาต์พุตใหม่มาสักพักแล้ว", "{0}", "เปิดแอปเพื่อเตือนมัน หรือให้เอเจนต์อื่นดูแบบอ่านอย่างเดียว"],
+		},
+		detail: {
+			approval: "คำขออนุมัติ: {0} ต้องได้รับสิทธิ์", tool: "เครื่องมือ", waiting: "Agent กำลังรอคำตอบจากคุณ",
+			done: "งานเสร็จแล้ว (รอบที่ {0})", doneCut: "งานเสร็จแล้ว (รอบที่ {0} ถูกตัดที่ max-tokens)", failedTurn: "งานไม่สำเร็จ (รอบที่ {0})",
+			cancelled: "ยกเลิกงานแล้ว (รอบที่ {0})", failedWith: "งานไม่สำเร็จ: {0}", files: "ไฟล์เปลี่ยน {0} ไฟล์", checksFailed: "การตรวจสอบไม่ผ่าน {0} รายการ",
+			checksUnknown: "การตรวจสอบไม่ทราบผล {0} รายการ", checksPassed: "การตรวจสอบผ่าน", sep: ", ", colon: ": ", stalled: "ไม่มีเอาต์พุตใหม่มา {0} นาทีแล้ว", stalledRepeat: "ข้อผิดพลาดเดิมเกิดขึ้น {0} ครั้งแล้ว", stalledOverdue: "ทำงานมา {0} นาทีแล้ว นานกว่าปกติมาก", stalledOneTurn: "หยุดหลังจากรอบเดียวทั้งที่งานยังไม่เสร็จ",
+		},
+		wrist: {
+			notSentTitle: "ข้อความจากนาฬิกายังไม่ถูกส่ง",
+			notSentBody: "เซสชันสิ้นสุดแล้ว จึงไม่ได้ส่งข้อความนี้",
+			failedBody: "ส่งข้อความนี้ไม่สำเร็จ (เซสชันอาจไม่ว่าง) เปิดแอปเพื่อส่งอีกครั้ง",
+			severalBody: "คำถามนี้มีหลายส่วน ตอบครั้งเดียวไม่พอ เปิดแอปเพื่อตอบ",
+		},
+		offline: { title: "รีเลย์ DSH ขาดการเชื่อมต่อ", body: "คอมพิวเตอร์เครื่องนี้หลุดจากรีเลย์มา {0} นาทีแล้ว โทรศัพท์จึงเชื่อมต่อไม่ได้ ตรวจสอบเครือข่ายของเครื่อง หรือรีสตาร์ต DSH ด้วยปลั๊กอินล่าสุด" },
+		quota: { title: "โควตาใกล้หมด", line: "{0} · {1}: เหลือ {2}%", next: "รายละเอียดและการคาดการณ์เวลาที่จะหมดอยู่ในหน้าการใช้งาน", "5h": "ช่วง 5 ชั่วโมง", weekly: "ช่วงรายสัปดาห์", monthly: "ช่วงรายเดือน" }, // T-134
+		action: { add_reminder: "เพิ่มการเตือนความจำ", add_event: "เพิ่มกิจกรรม", set_alarm: "ตั้งปลุก", set_timer: "ตั้งตัวจับเวลา", open_link: "เปิดลิงก์", other: "การทำงานบนโทรศัพท์", min: "นาที" },
+		risk: { head: "ความเสี่ยง: {0}", "force-push": "force push", delete: "ลบไฟล์", secrets: "แตะต้องคีย์หรือข้อมูลลับ", outside: "เขียนนอกโฟลเดอร์โปรเจกต์", network: "ใช้เครือข่าย", sep: ", " },
 	},
 };
 
@@ -353,6 +465,9 @@ const BASE = [
 	[/^任务失败（轮次 (\S+?)）$/, "failedTurn"],
 	[/^任务已取消（轮次 (\S+?)）$/, "cancelled"],
 	[/^已有 (\d+) 分钟没有新输出$/, "stalled"], // T-130
+	[/^同一个错误已出现 (\d+) 次$/, "stalledRepeat"], // T-374
+	[/^已运行 (\d+) 分钟，远超平时用时$/, "stalledOverdue"],
+	[/^一轮就停了，活还没做完$/, "stalledOneTurn"],
 ];
 
 /** A summary like "3 个文件改动，检查通过" in [lang], or null when it is not one. */

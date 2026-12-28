@@ -105,15 +105,21 @@ export class PhoneSession {
  *   mode:"bulk"：大文件会话（T-48，握手负载 mode:"bulk"，见 connector.js）。
  *   signal：开一条 P2P 信令连接（T-26）：地址带 `?mode=signal`，握手负载带 `mode:"signal"`，之后只收发
  *   SIGNAL 帧（phone.signal() / phone.signals / phone.onSignal）。
+ *   ticket：付费中继票据（T-271：电脑连另一台电脑的房间用，由付费手机申请后交给这台电脑，只在内存里）。
  *   kind:"computer"：一台电脑以电脑身份连另一台（T-94，lib/peer/）；对方只会把它升为电脑，不会降为手机。
+ *   intro：另一台电脑签发的介绍票据（T-371，lib/peer/introduce.js），代替配对码；对方电脑上确认之前一律 4430。
  */
-export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", otp, WebSocketImpl = globalThis.WebSocket, timeoutMs = 10_000, resume = false, lan = false, signal = false, mode, kind }) {
+export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", otp, WebSocketImpl = globalThis.WebSocket, timeoutMs = 10_000, resume = false, lan = false, signal = false, mode: mode0, kind, ticket, intro, transfer }) {
+	// transfer (T-390 H3): a computer-to-computer bundle connection on our relay, `?mode=transfer` with the account's lease
+	// (lib/acp/collab/remote/relay-lease.js); on the other computer it is a bulk session.
+	const mode = transfer ? "bulk" : mode0;
 	return new Promise((resolve, reject) => {
 		const phone = new PhoneSession();
 		// lan：电脑 LAN 桥上的局域网加密通道（T-25），路径不带房间号（房间号只在 Noise 的序言里）
 		const base = trimTrailingSlashes(relayUrl);
-		const query = [resume || signal || mode === "bulk" ? "v=2" : "", signal ? "mode=signal" : ""].filter(Boolean).join("&");
-		const ws = new WebSocketImpl(lan ? `${base}/v1/lan` : `${base}/v1/guest/${room}${query ? `?${query}` : ""}`);
+		const query = [resume || signal || mode === "bulk" ? "v=2" : "", signal ? "mode=signal" : transfer && !lan ? "mode=transfer" : ""].filter(Boolean).join("&");
+		// ticket (T-271): a paid relay ticket for this room, in the header the relay reads (never in the URL, which ends in access logs)
+		const ws = new WebSocketImpl(lan ? `${base}/v1/lan` : `${base}/v1/guest/${room}${query ? `?${query}` : ""}`, ...(ticket && !lan ? [{ headers: { "x-dsh-relay-ticket": ticket, ...(transfer?.lease ? { "x-dsh-relay-lease": transfer.lease } : {}) } }] : []));
 		ws.binaryType = "arraybuffer";
 		phone.ws = ws;
 		let noise = null;
@@ -138,7 +144,7 @@ export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", ot
 			noise = new NoiseInitiator({ s: device, rs: pcPub, prologue: enc.encode(`DSH-RELAY/1|${room}`) });
 			stage = "handshake";
 			phone._setState("handshake");
-			ws.send(noise.writeMessage1(enc.encode(JSON.stringify({ v: 1, name, ...(kind ? { kind } : {}), ...(signal ? { mode: "signal" } : mode === "bulk" ? { mode } : {}), ...(otp && !opened && !signal && !mode ? { otp } : {}) }))));
+			ws.send(noise.writeMessage1(enc.encode(JSON.stringify({ v: 1, name, ...(kind ? { kind } : {}), ...(signal ? { mode: "signal" } : mode === "bulk" ? { mode } : {}), ...(otp && !opened && !signal && !mode ? { otp } : {}), ...(intro && !opened && !signal && !mode ? { intro } : {}) }))));
 			if (opened) {
 				clearTimeout(phone._rehandshakeTimer);
 				phone._rehandshakeTimer = setTimeout(() => phone.close(4408, "re-handshake timeout"), timeoutMs);
@@ -193,6 +199,10 @@ export function connectPhone({ relayUrl, room, pcPub, device, name = "Phone", ot
 					phone.pinger = setInterval(() => { try { ws.send(JSON.stringify({ t: "ping" })); } catch { /* 连接正在断开 */ } }, 20_000);
 					phone.pinger.unref?.();
 					clearTimeout(timer);
+					// The computer closes a session that sends nothing it can decrypt soon after the handshake (replay guard), and
+					// the caller may not ask for anything yet: say something now, as the app does (relay_client.dart). A signal
+					// session sends its offer at once and has a frame budget: nothing extra there.
+					if (!signal) phone.mux.ping().catch(() => {});
 					phone._setState("open");
 					return resolve(phone);
 				}

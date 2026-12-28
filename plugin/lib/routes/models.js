@@ -8,8 +8,12 @@
 import { credentialRef } from "@deepseek-ai/dsh-credentials";
 import { deriveKeyRef } from "../account-usage-query.js";
 import { redactPathText, redactSecretText } from "../api-helpers.js";
-import { readSettingsSection } from "../host-compat.js";
+import { CUSTOM_NS, customDirEntry, customProviderRows, isCustomRoute } from "../custom-llm-providers.js";
+import { isChannelApi, normalizeHeaders } from "../model-channels.js";
+import { channelAgents, handleChannelRoutes, newChatDefault, probeChannelRoute } from "./model-channels.js"; // T-394
+import { readSettingsSection, readSettingsSectionStrict } from "../host-compat.js";
 import { requireGet, requirePost, sendJson } from "../http-util.js";
+import { MAX_IMAGES_HARD } from "../image-limits.js";
 import { projectionOf, rpcError } from "../rpc-adapter.js";
 import { NOT_HANDLED } from "./route-groups.js";
 import { trimTrailingSlashes } from "../trim-slashes.js";
@@ -73,6 +77,8 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 		// DEFAULT_MAX_MESSAGE_IMAGE_BYTES = 200*1024*1024，此前误写 20MB，projection 缺失时
 		// App 端总大小会被错误限制在 20MB（单张限额两者一致，均为 20MB）。
 		const imageLimitsDefaults = {
+			limitBy: "bytes",
+			maxImagesHard: MAX_IMAGES_HARD,
 			maxImageBytes: 20 * 1024 * 1024,
 			maxImagesPerMessage: 20,
 			maxMessageImageBytes: 200 * 1024 * 1024,
@@ -87,7 +93,14 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 				const value = await apiRpc("session.control", {}, 15000);
 				const limits = projectionOf(value, sessionId)?.imageLimits ?? null;
 				if (limits && typeof limits === "object") {
-					imageLimitsCache = { at: Date.now(), value: { ...imageLimitsDefaults, ...limits } };
+					// The kernel's own count stays (old apps count by it); "limitBy bytes" is only advertised when the kernel
+					// gives none, so the default 20 is then kept for old apps.
+					const merged = { ...imageLimitsDefaults, ...limits };
+					if (Object.hasOwn(limits, "maxImagesPerMessage")) {
+						delete merged.limitBy;
+						delete merged.maxImagesHard;
+					}
+					imageLimitsCache = { at: Date.now(), value: merged };
 					return imageLimitsCache.value;
 				}
 			} catch {
@@ -183,20 +196,47 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 	}
 
 	// ── v2.6：模型提供商（与 PC 端 设置→模型 同一配置通道） ──
+	// T-394: the agents' channel choice and the new-chat default (lib/routes/model-channels.js).
+	if (rest === "/llm-providers/agents" || rest === "/llm-providers/default") {
+		await handleChannelRoutes(deps, req, res, rest, method);
+		return;
+	}
 	if (rest === "/llm-providers") {
 		const llm = ctx.get("llm");
 		if (!llm) return error(res, 503, "llm-unavailable");
 		const settings = ctx.get("settings");
 		const credentials = ctx.get("credentials");
 		if (method === "GET" || method === "HEAD") {
-			let registered = [];
-			let configurable = [];
-			try {
-				registered = await llm.listProviders();
-				configurable = await llm.listConfigurableProviders();
-			} catch {
-				// 服务不可用：空列表
-			}
+			// T-325: what cannot be read is named in `errors`, so the phone does not show "no providers" (or a
+			// half-empty row) for a read failure. What could be read is still sent.
+			const errors = new Set();
+			const failed = (code, cause) => {
+				errors.add(code);
+				ctx.logger.warn(`mobile-remote: llm-providers ${code}: ${redactSecretText(cause?.message ?? cause, "")}`);
+			};
+			const listed = async (read) => {
+				try {
+					return await read();
+				} catch (err) {
+					failed("provider-list-unreadable", err);
+					return null;
+				}
+			};
+			const registeredRead = await listed(() => llm.listProviders());
+			const configurableRead = await listed(() => llm.listConfigurableProviders());
+			if (registeredRead === null && configurableRead === null) return error(res, 502, "providers-unreadable");
+			const registered = registeredRead ?? [];
+			const configurable = configurableRead ?? [];
+			const describeKey = async (entry) => {
+				if (!credentials || !entry.apiKeyRef) return;
+				try {
+					const info = await credentials.describe(credentialRef(entry.apiKeyRef));
+					entry.keyConfigured = info?.configured ?? false;
+					entry.keyWritable = info?.writable ?? false;
+				} catch (err) {
+					failed("credentials-unreadable", err);
+				}
+			};
 			const rows = [];
 			const seen = new Set();
 			for (const p of registered) {
@@ -209,36 +249,43 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 				entry.settingsNs = c.settingsNs;
 				entry.settingsPath = c.settingsPath ?? [];
 				if (settings && entry.settingsNs) {
-					try {
-						// v3.1.6(issue #19)：0.2.0 移除了 settings.get(ns)，改由 describe() 提供；
-						// 跨代读取由 readSettingsSection 收敛（取不到即视为"无此配置"）。
-						const section = readSettingsSection(settings, entry.settingsNs);
-						let prof = section;
-						for (const k of entry.settingsPath) prof = prof?.[k];
-						if (prof && typeof prof === "object") {
-							entry.baseURL = typeof prof.baseURL === "string" ? prof.baseURL : null;
-							entry.apiKeyRef = typeof prof.apiKeyEnv === "string" && prof.apiKeyEnv !== "" ? prof.apiKeyEnv : null;
-							entry.catalogModels = Array.isArray(prof.models)
-								? prof.models.map((m) => ({ id: m.id, name: m.name ?? m.id }))
-								: null;
-						}
-					} catch {
-						// 命名空间未注册/不可读：保持空配置
+					// v3.1.6(issue #19)：0.2.0 移除了 settings.get(ns)，改由 describe() 提供；
+					// 跨代读取由 readSettingsSectionStrict 收敛：读不到记进 errors，命名空间不存在则留空。
+					const section = readSettingsSectionStrict(settings, entry.settingsNs);
+					if (!section.ok) failed("provider-settings-unreadable", section.reason);
+					let prof = section.ok ? section.value : undefined;
+					for (const k of entry.settingsPath) prof = prof?.[k];
+					if (prof && typeof prof === "object") {
+						entry.baseURL = typeof prof.baseURL === "string" ? prof.baseURL : null;
+						entry.apiKeyRef = typeof prof.apiKeyEnv === "string" && prof.apiKeyEnv !== "" ? prof.apiKeyEnv : null;
+						entry.catalogModels = Array.isArray(prof.models)
+							? prof.models.map((m) => ({ id: m.id, name: m.name ?? m.id }))
+							: null;
 					}
 				}
-				if (credentials && entry.apiKeyRef) {
-					try {
-						const info = await credentials.describe(credentialRef(entry.apiKeyRef));
-						entry.keyConfigured = info?.configured ?? false;
-						entry.keyWritable = info?.writable ?? false;
-					} catch {
-						// 凭据服务不可用：标记未配置
-					}
-				}
+				await describeKey(entry);
 				if (row) Object.assign(row, entry);
 				else rows.push(entry);
 			}
-			sendJson(res, 200, { ok: true, providers: rows });
+			// T-170 stage 2: custom OpenAI-protocol providers added from the phone or the desktop's custom card.
+			let custom = [];
+			try {
+				custom = customProviderRows(settings, configurable);
+			} catch (err) {
+				failed("provider-settings-unreadable", err);
+			}
+			for (const entry of custom) {
+				await describeKey(entry);
+				// T-394: a saved channel the host has registered is listed from its profile (address, key, protocol).
+				const live = rows.find((r) => r.id === entry.id);
+				if (!live) rows.push(entry);
+				else if (!live.settingsNs) Object.assign(live, entry);
+				else Object.assign(live, { custom: true, api: entry.api, headerNames: entry.headerNames });
+			}
+			// T-394: who uses which channel, and what a new chat starts with.
+			const agents = await channelAgents(deps.agentHub);
+			const newChat = newChatDefault({ ctx });
+			sendJson(res, 200, { ok: true, providers: rows, agents, newChatDefault: newChat, ...(errors.size > 0 ? { errors: [...errors] } : {}) });
 			return;
 		}
 		if (method === "POST") {
@@ -255,10 +302,13 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 			} catch {
 				// 目录不可用
 			}
-			const dir = configurable.find((c) => c.provider === provider && c.settingsNs === ns);
+			const dir = configurable.find((c) => c.provider === provider && c.settingsNs === ns) ?? customDirEntry(provider, ns, configurable);
 			if (!dir) return error(res, 400, "unknown-provider", "提供商不在可配置目录中");
 			if (!settings) return error(res, 503, "settings-unavailable");
 			if (baseURL === "") return error(res, 400, "baseURL-required");
+			// T-394: a channel speaks one of three protocols and may carry request headers (lib/model-channels.js).
+			const custom = ns === CUSTOM_NS && isCustomRoute(provider);
+			if (body.api !== undefined && custom && !isChannelApi(body.api)) return error(res, 400, "protocol-unsupported");
 			const path = dir.settingsPath ?? [];
 			// 密钥引用：profile 已记录则沿用（与 PC 端一致），否则按 deriveKeyRef 派生
 			let ref = null;
@@ -314,6 +364,12 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 					baseURL,
 					...(models ? { models } : {}),
 				};
+				if (custom && body.headers !== undefined) {
+					const h = normalizeHeaders(body.headers, existingProfile?.headers ?? {});
+					if (!h.ok) return error(res, 400, h.code);
+					if (Object.keys(h.headers).length > 0) profile.headers = h.headers;
+					else delete profile.headers;
+				}
 				if (apiKey !== "" || body.removeKey === true) {
 					if (apiKey !== "") profile.apiKeyEnv = ref;
 					else delete profile.apiKeyEnv;
@@ -352,14 +408,19 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 			// 目录不可用
 		}
 		if (!configurable.some((c) => c.settingsNs === ns)) return error(res, 400, "unknown-namespace");
+		// T-394: a channel (protocol named, or a saved channel route) is probed by us with its draft headers.
+		if (ns === CUSTOM_NS && (typeof body.api === "string" || typeof body.protocol === "string" || isCustomRoute(body.provider))) {
+			return probeChannelRoute({ ctx, error, fetchImpl: deps.probeFetch }, res, body);
+		}
 		try {
 			let discovered = null;
 			let usedFallback = false;
 			try {
 				discovered = await llm.discoverModels(ns, {
 					baseURL,
-					...(typeof body.protocol === "string" && body.protocol !== "" ? { protocol: body.protocol } : {}),
-					...(apiKey !== "" ? { credential: apiKey } : {}),
+					// DSH reads `api` and `apiKey` (LlmModelDiscoveryRequest, 0.2.2-rc.5 to 0.3.0-rc.4).
+					...(typeof body.protocol === "string" && body.protocol !== "" ? { api: body.protocol } : {}),
+					...(apiKey !== "" ? { apiKey } : {}),
 				});
 			} catch (err) {
 				// 内核适配器未注册模型探测（rc.5 deepseek 适配器即如此）：

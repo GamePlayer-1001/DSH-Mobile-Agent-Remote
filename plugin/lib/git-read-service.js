@@ -5,6 +5,8 @@ import { createBundledGitReadProvider } from "./git-read-bundled-provider.js";
 import { isProtectedPath } from "./protected-paths.js";
 
 const MAX_GRAPH_TIPS = 5;
+/** T-221 (5): the most status rows one snapshot keeps (the phone pages through them). */
+const MAX_WORKTREE_ENTRIES = 100_000;
 
 function failure(code, status, message = code) {
 	const error = new Error(message);
@@ -86,6 +88,10 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 	};
 	const service = {
 		capabilities,
+		/** T-221: the repository root a session's binding allows (lib/git-write-service.js; same checks as every read). */
+		async rootFor(sessionId, repositoryId) { return (await binding(sessionId, repositoryId)).root; },
+		/** T-221: the repository root of a folder inside a registered workspace, or a 403/404 failure. */
+		authorizeFolder: (cwd) => authorizedRoot(cwd),
 		async capabilitiesForSession(sessionId) {
 			const current = session(sessionId);
 			const base = capabilities();
@@ -114,19 +120,52 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 				detached: rawInfo.detached === true, empty: rawInfo.empty === true,
 			};
 		},
-		async worktree(sessionId, repositoryId) {
+		/**
+		 * T-221 (5): the status list in pages instead of cut at 2,000. The first call runs `git status` and keeps the
+		 * whole list (up to MAX_WORKTREE_ENTRIES) as a snapshot; `cursor` (with its `snapshotId`) reads the next page
+		 * from it without running Git again. `since` (a snapshot id the phone holds) answers `unchanged: true` with no
+		 * lists when nothing moved. An older phone sends neither and gets the first 2,000 rows, `truncated` as before.
+		 */
+		async worktree(sessionId, repositoryId, { cursor, snapshotId: pageOf, since, limit } = {}) {
 			const authorized = await binding(sessionId, repositoryId);
+			const pageSize = Math.max(1, Math.min(5000, Number(limit) || 2000));
+			const page = (snap, offset) => {
+				const slice = snap.entries.slice(offset, offset + pageSize);
+				let nextCursor = null;
+				if (offset + slice.length < snap.entries.length) {
+					nextCursor = randomUUID();
+					snap.cursors.set(nextCursor, offset + slice.length);
+					keepBounded(snap.cursors, 256);
+				}
+				const row = ({ path, oldPath, status, conflicted }) => ({ path, ...(oldPath ? { oldPath } : {}), status, conflicted });
+				return {
+					repositoryId, snapshotId: snap.id,
+					staged: slice.filter((e) => e.index).map(row), unstaged: slice.filter((e) => e.worktree).map(row),
+					untracked: slice.filter((e) => e.status === "untracked").map(({ path, status, conflicted }) => ({ path, status, conflicted })),
+					truncated: nextCursor !== null || snap.cut, total: snap.entries.length, offset, nextCursor,
+				};
+			};
+			if (cursor !== undefined) {
+				const snap = worktreeSnapshots.get(pageOf);
+				const offset = snap?.cursors.get(cursor);
+				if (!snap || snap.sessionId !== sessionId || snap.repositoryId !== repositoryId || snap.root !== authorized.root || snap.expiresAt <= now() || !Number.isInteger(offset)) throw failure("worktree-stale", 409);
+				return page(snap, offset);
+			}
 			let reader = typeof provider.worktree === "function" ? provider : createBundledGitReadProvider(ctx);
 			let raw = await reader.worktree(authorized.root);
 			if (typeof raw?.signature !== "string" || raw.signature === "" || !Array.isArray(raw.entries)) {
 				reader = createBundledGitReadProvider(ctx);
 				raw = await reader.worktree(authorized.root);
 			}
-			const entries = (raw.entries ?? []).filter((entry) => safeFilePath(entry.path)).slice(0, 2000);
-			const snapshotId = createHash("sha256").update(`${repositoryId}\0${raw.signature}\0${JSON.stringify(entries)}`).digest("base64url");
-			worktreeSnapshots.set(snapshotId, { sessionId, repositoryId, root: authorized.root, signature: raw.signature, entries, reader, expiresAt: now() + snapshotTtlMs });
-			keepBounded(worktreeSnapshots, 128);
-			return { repositoryId, snapshotId, staged: entries.filter((e) => e.index).map(({ path, oldPath, status, conflicted }) => ({ path, ...(oldPath ? { oldPath } : {}), status, conflicted })), unstaged: entries.filter((e) => e.worktree).map(({ path, oldPath, status, conflicted }) => ({ path, ...(oldPath ? { oldPath } : {}), status, conflicted })), untracked: entries.filter((e) => e.status === "untracked").map(({ path, status, conflicted }) => ({ path, status, conflicted })), truncated: (raw.entries ?? []).length > 2000 };
+			const safe = (raw.entries ?? []).filter((entry) => safeFilePath(entry.path));
+			const entries = safe.slice(0, MAX_WORKTREE_ENTRIES);
+			const id = createHash("sha256").update(`${repositoryId}\0${raw.signature}\0${JSON.stringify(entries)}`).digest("base64url");
+			if (typeof since === "string" && since === id) return { repositoryId, snapshotId: id, unchanged: true, total: entries.length };
+			const snap = { id, sessionId, repositoryId, root: authorized.root, signature: raw.signature, entries, cut: safe.length > entries.length, reader, expiresAt: now() + snapshotTtlMs, cursors: new Map() };
+			worktreeSnapshots.delete(id);
+			worktreeSnapshots.set(id, snap);
+			keepBounded(worktreeSnapshots, 32);
+			return page(snap, 0);
 		},
 		async preview(sessionId, repositoryId, { kind, snapshotId, path, oid } = {}) {
 			const authorized = await binding(sessionId, repositoryId);

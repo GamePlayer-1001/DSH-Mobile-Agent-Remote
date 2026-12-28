@@ -1,5 +1,5 @@
 /**
- * The computer's IPv4 addresses, from `os.networkInterfaces()`.
+ * The computer's IPv4 addresses, from `os.networkInterfaces()`, and its global IPv6 ones (T-208).
  *
  * Two lists:
  *   - `localIpv4`: addresses a request may arrive on (the Host allow-list);
@@ -55,3 +55,23 @@ export const localIpv4 = (table) => entries(table).filter(usable).map(({ iface }
 
 export const advertisedIpv4 = (table) =>
 	entries(table).filter((e) => usable(e) && !isContainerInterface(e.name)).map(({ iface }) => iface.address);
+
+/** A global unicast IPv6 address (2000::/3), not a unique-local (fc00::/7) or link-local (fe80::/10) one. */
+export const isGlobalIpv6 = (address) => {
+	const a = String(address).toLowerCase();
+	if (!a.includes(":")) return false;
+	const first = Number.parseInt(a.split(":")[0], 16);
+	return Number.isFinite(first) && (first & 0xe000) === 0x2000;
+};
+
+/**
+ * T-208: global IPv6 addresses for the encrypted LAN path (the phone races them when it has IPv6 too).
+ * Same interface rules as `advertisedIpv4`. Node reports `family` as "IPv6" (or 6 on Node 18.0-18.3).
+ * Stable addresses first: macOS and Windows also list short-lived privacy addresses, which rotate.
+ */
+export const advertisedIpv6 = (table) =>
+	entries(table)
+		.filter(({ name, iface }) =>
+			(iface.family === "IPv6" || iface.family === 6) && !iface.internal && !VIRTUAL_ADAPTER.test(name) &&
+			!isContainerInterface(name) && isGlobalIpv6(iface.address))
+		.map(({ iface }) => iface.address);
