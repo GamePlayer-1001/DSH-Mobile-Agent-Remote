@@ -4,8 +4,9 @@
  * The user's own `codex` binary is started as `codex app-server` (JSON-RPC over stdio, one JSON object per line),
  * asked `initialize` → `initialized` → `account/rateLimits/read`, and closed. It answers from its own login in
  * `~/.codex`: this plugin never reads, stores or sends a token, embeds no client id and calls no URL itself.
- * Not signed in, an API-key login, an old Codex without the method, or no Codex at all: no answer (`null`), so the
- * agent stays hidden.
+ * T-387: when it cannot read, it says why ({ unavailable: reason }, lib/quota/run-json.js): no Codex at all
+ * (`not-found`), no answer in time (`timeout`), a Codex without the method (`too-old`), and, asked through the documented
+ * `account/read` only after the read failed, not signed in (`not-signed-in`) or an API-key login (`api-key-login`).
  *
  * Answer (the usage page's quota shape, lib/account-usage.js):
  *   { windows: [{ window, remainingPercent, resetAt?, limited? }], credits?: { unlimited, balance? }, plan? }
@@ -13,8 +14,10 @@
  */
 import { spawn } from "node:child_process";
 import { usageWindowLabel } from "../account-usage.js";
+import { unavailable } from "./run-json.js";
 
-export const CODEX_TIMEOUT_MS = 20_000;
+/** Measured 2026-12-23 on the owner's Mac: 5 to 11 s per read (codex 0.180.0), so 20 s left little room on a slow line. */
+export const CODEX_TIMEOUT_MS = 30_000;
 const MAX_LINE = 1 << 20;
 const CLIENT_INFO = Object.freeze({ name: "dsh_mobile_quota", title: "DSH Mobile quota", version: "1" });
 
@@ -66,9 +69,21 @@ export function normalizeCodexRateLimits(result) {
 	return { windows, ...(credits ? { credits } : {}), ...(plan && plan !== "unknown" ? { plan } : {}) };
 }
 
+/** Whether an error answer means this Codex does not know the method (it answers "unknown variant `<method>`"). */
+const unknownMethod = (e) => e?.code === -32601 || /unknown variant/i.test(String(e?.message ?? ""));
+
+/** The `account/read` answer → why the limits could not be read, or null (a ChatGPT login: nothing to show). */
+export function reasonOfAccount(m) {
+	if (m?.error) return unavailable(unknownMethod(m.error) ? "too-old" : "failed");
+	const a = m?.result?.account;
+	if (a === null || a === undefined) return unavailable("not-signed-in");
+	if (a?.type === "apiKey") return unavailable("api-key-login");
+	return a?.type === "chatgpt" ? unavailable("no-data", "ChatGPT login, no rate limits in the answer") : unavailable("not-supported");
+}
+
 /**
- * Ask the user's `codex app-server` once. Resolves to the normalized answer, or null (no Codex, not signed in,
- * method missing, timeout). Never rejects.
+ * Ask the user's `codex app-server` once. Resolves to the normalized answer, null (a ChatGPT login with nothing to
+ * show), or `{ unavailable: reason }`. Never rejects.
  * @param {{ command?:string, spawnImpl?:typeof spawn, timeoutMs?:number, env?:object }} [opts]
  */
 export function readCodexQuota({ command = "codex", spawnImpl = spawn, timeoutMs = CODEX_TIMEOUT_MS, env = process.env } = {}) {
@@ -84,22 +99,22 @@ export function readCodexQuota({ command = "codex", spawnImpl = spawn, timeoutMs
 			try { child?.kill("SIGTERM"); } catch { /* gone */ }
 			resolve(value);
 		};
-		const timer = setTimeout(() => finish(null), timeoutMs);
+		const timer = setTimeout(() => finish(unavailable("timeout")), timeoutMs);
 		timer.unref?.();
 		try {
 			child = spawnImpl(command, ["app-server"], { stdio: ["pipe", "pipe", "ignore"], env, windowsHide: true });
-		} catch {
-			finish(null);
+		} catch (err) {
+			finish(unavailable(err?.code === "ENOENT" ? "not-found" : "failed"));
 			return;
 		}
-		const send = (m) => { try { child.stdin.write(`${JSON.stringify(m)}\n`); } catch { finish(null); } };
-		child.on("error", () => finish(null));
-		child.on("exit", () => finish(null));
-		child.stdin?.on?.("error", () => finish(null));
+		const send = (m) => { try { child.stdin.write(`${JSON.stringify(m)}\n`); } catch { finish(unavailable("failed")); } };
+		child.on("error", (err) => finish(unavailable(err?.code === "ENOENT" ? "not-found" : "failed")));
+		child.on("exit", () => finish(unavailable("failed")));
+		child.stdin?.on?.("error", () => finish(unavailable("failed")));
 		child.stdout.setEncoding?.("utf8");
 		child.stdout.on("data", (chunk) => {
 			buf += chunk;
-			if (buf.length > MAX_LINE) return finish(null);
+			if (buf.length > MAX_LINE) return finish(unavailable("failed"));
 			let i;
 			while ((i = buf.indexOf("\n")) >= 0) {
 				const line = buf.slice(0, i).trim();
@@ -108,11 +123,16 @@ export function readCodexQuota({ command = "codex", spawnImpl = spawn, timeoutMs
 				let m;
 				try { m = JSON.parse(line); } catch { continue; }
 				if (m?.id === 1) {
-					if (m.error) return finish(null);
+					if (m.error) return finish(unavailable("failed"));
 					send({ method: "initialized" });
 					send({ id: 2, method: "account/rateLimits/read", params: { excludeResetCreditDetails: true } });
 				} else if (m?.id === 2) {
-					return finish(m.error ? null : normalizeCodexRateLimits(m.result));
+					if (m.error && unknownMethod(m.error)) return finish(unavailable("too-old"));
+					const q = m.error ? null : normalizeCodexRateLimits(m.result);
+					if (q) return finish(q);
+					send({ id: 3, method: "account/read", params: {} }); // T-387: why there is nothing
+				} else if (m?.id === 3) {
+					return finish(reasonOfAccount(m));
 				}
 			}
 		});

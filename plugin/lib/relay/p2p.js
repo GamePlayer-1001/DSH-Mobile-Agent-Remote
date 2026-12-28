@@ -19,15 +19,22 @@
  *   answer {sdp}                       PC → phone, SDP without candidates (they are trickled)
  *   ice    {cand:{candidate,sdpMid,sdpMLineIndex}|null}   both ways, null = end of candidates
  *   bye                                either side: no P2P (PC: werift missing / busy / failed)
+ *
+ * T-412 (route C): the user's own TURN servers (./own-routes.js) join every attempt from this computer's own config,
+ * with fresh credentials; the phone gets the same list inside the signal handshake (./connector.js). A link whose
+ * relay candidates are all on the user's TURN is "direct" (free, theirs); one through ours stays "turn" (paid).
  */
+import { lookup } from "node:dns/promises";
+import { isIP } from "node:net";
 import { registerFeature } from "../protocol.js";
 import { IceCandidateBudget } from "./ice-budget.js";
+import { ownTurnHosts, ownTurnIceServers } from "./own-routes.js";
 
 export const P2P_LABEL = "dsh";
 export const DEFAULT_STUN = Object.freeze(["stun:stun.cloudflare.com:3478"]);
 /** Keep well under the 48-frame signal budget: handshake 1 + answer 1 + candidates + end + bye. */
 export const MAX_LOCAL_CANDIDATES = 24;
-export const P2P_TIMING = Object.freeze({ openMs: 15_000, maxPeers: 4, stunGatherSec: 3 });
+export const P2P_TIMING = Object.freeze({ openMs: 15_000, maxPeers: 4, stunGatherSec: 3, routeCheckMs: 2_000 });
 
 /** werift's own ESM bundle, vendored without its media dependencies (T-87, tools/vendor-werift.mjs). */
 export const loadWerift = () => import("../../vendor/werift/index.mjs");
@@ -65,6 +72,82 @@ export function offerIceServers(list, hosts = TURN_HOSTS) {
 		out.push({ ...s, urls });
 	}
 	return out;
+}
+
+/**
+ * T-204 O1 (D111): P2P over TURN uses our paid Hong Kong coturn, so it is the relay for D90/D96/D97. The route of a
+ * channel comes from its selected ICE candidate pair (werift getStats, the same reading as the phone's
+ * p2p_network.dart): "turn" when either end is a relay candidate, or when the far end's address is one of our TURN
+ * nodes (a modified app that withholds its relay candidate shows up as peer-reflexive from there); "direct" when both
+ * ends are host / srflx / prflx; "unknown" otherwise (no selected pair yet, stats unavailable). Only "direct" is free.
+ */
+const DIRECT_TYPES = new Set(["host", "srflx", "prflx"]);
+const ipKey = (a) => String(a ?? "").toLowerCase().replace(/^\[|\]$/g, "").replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/, "");
+
+export async function p2pRoute(pc, turnAddresses = null, ownTurnAddresses = null) {
+	let all;
+	try {
+		const report = await pc.getStats();
+		all = [...(report?.values?.() ?? [])];
+	} catch {
+		return "unknown";
+	}
+	const byId = new Map(all.filter((s) => typeof s?.id === "string").map((s) => [s.id, s]));
+	const selected = new Set(all.filter((s) => s?.type === "transport" && typeof s.selectedCandidatePairId === "string").map((s) => s.selectedCandidatePairId));
+	if (selected.size !== 1) return "unknown";
+	const pair = byId.get([...selected][0]);
+	if (pair?.type !== "candidate-pair" || pair.state !== "succeeded") return "unknown";
+	const local = byId.get(pair.localCandidateId), remote = byId.get(pair.remoteCandidateId);
+	const types = [local?.candidateType, remote?.candidateType];
+	// T-412: every relay end on the user's own TURN (and none on ours) is the user's route: free, "direct".
+	if (types.includes("relay")) return (await onOwnTurn([local, remote], turnAddresses, ownTurnAddresses)) ? "direct" : "turn";
+	if (!types.every((t) => DIRECT_TYPES.has(t))) return "unknown";
+	if (turnAddresses) {
+		try {
+			if ((await turnAddresses()).has(ipKey(remote.address))) return "turn";
+		} catch {
+			/* no answer: the candidate types decide */
+		}
+	}
+	return "direct";
+}
+
+/** T-412: whether every relay candidate of the pair has an address of the user's TURN, and none one of ours. */
+async function onOwnTurn(ends, turnAddresses, ownTurnAddresses) {
+	if (!ownTurnAddresses) return false;
+	try {
+		const own = await ownTurnAddresses();
+		if (!own || own.size === 0) return false;
+		const ours = turnAddresses ? await turnAddresses().catch(() => new Set()) : new Set();
+		const relays = ends.filter((c) => c?.candidateType === "relay").map((c) => ipKey(c.address));
+		return relays.length > 0 && relays.every((a) => own.has(a) && !ours.has(a));
+	} catch {
+		return false;
+	}
+}
+
+/** T-412: the addresses of the user's own TURN hosts (IPs as they are, names looked up; a failed lookup: none). */
+export async function ownTurnAddresses({ hosts = ownTurnHosts(), resolve = (n) => lookup(n, { all: true }), timeoutMs = 3_000 } = {}) {
+	const late = (ms) => new Promise((_, no) => { const t = setTimeout(no, ms); t.unref?.(); });
+	const rows = await Promise.all(hosts.map((h) => (isIP(h) ? [{ address: h }] : Promise.race([resolve(h), late(timeoutMs)]).catch(() => null))));
+	return new Set(rows.flat().filter(Boolean).map((r) => ipKey(r.address)));
+}
+
+/** Our TURN nodes (relay/cloudflare/src/turn.js TURN_URLS): hk-turn and hk-relay share the Hong Kong node. */
+export const TURN_NODE_NAMES = Object.freeze(["hk-turn.dsh.claud.ing", "hk-relay.dsh.claud.ing"]);
+let turnNodeCache = null;
+/** The addresses of [TURN_NODE_NAMES], looked up at most every 10 minutes (a failed lookup: an empty set for a minute). */
+export function turnNodeAddresses({ names = TURN_NODE_NAMES, resolve = (n) => lookup(n, { all: true }), now = Date.now, timeoutMs = 3_000 } = {}) {
+	if (turnNodeCache && turnNodeCache.until > now()) return turnNodeCache.set;
+	const entry = { until: now() + 600_000, set: null };
+	const late = (ms) => new Promise((_, no) => { const t = setTimeout(no, ms); t.unref?.(); });
+	entry.set = Promise.all(names.map((n) => Promise.race([resolve(n), late(timeoutMs)]).catch(() => null))).then((rows) => {
+		const set = new Set(rows.flat().filter(Boolean).map((r) => ipKey(r.address)));
+		if (set.size === 0) entry.until = now() + 60_000;
+		return set;
+	});
+	turnNodeCache = entry;
+	return entry.set;
 }
 
 export function turnTlsServername(iceServers) {
@@ -235,17 +318,43 @@ class Attempt {
 			this.opened = true;
 			clearTimeout(this.timer);
 			const sock = new ChannelSocket(ch, { onClose: () => this.dispose("channel closed") });
-			const link = this.host.connector.acceptDirect(sock, { ip: "p2p" });
-			if (!link) this.dispose("busy");
-			else this.host.log("p2p: 数据通道已建立，开始 Noise 握手");
+			// T-204 O1: not direct until the selected ICE pair says so (TURN = the paid relay, D111).
+			const link = this.host.connector.acceptDirect(sock, { ip: "p2p", route: "unknown" });
+			if (!link) return void this.dispose("busy");
+			this.host.log("p2p: 数据通道已建立，开始 Noise 握手");
+			this.#watchRoute(link);
 		};
 		if (ch.readyState === "open") start();
 		else ch.stateChanged.subscribe((s) => s === "open" && start());
+	}
+	/** T-204 O1: reads the selected pair now, on every ICE state change and every `routeCheckMs`; tags the link. */
+	#watchRoute(link) {
+		this.route = "unknown";
+		this.routeGen = 0;
+		const apply = (route) => {
+			if (this.disposed || route === this.route) return;
+			this.route = route;
+			link.setRoute?.(route);
+			if (route === "turn") this.host.log("p2p: 经 TURN 中转，按中继对待（实时预览与文件传输不走这条路）");
+		};
+		const check = () => {
+			if (this.disposed || !this.pc) return;
+			const gen = ++this.routeGen;
+			p2pRoute(this.pc, this.host.turnAddresses, this.host.ownTurnAddresses).then((r) => gen === this.routeGen && apply(r), () => {});
+		};
+		this.pc?.iceConnectionStateChange?.subscribe?.((s) => {
+			if (s !== "connected" && s !== "completed") { this.routeGen++; apply("unknown"); }
+			check();
+		});
+		check();
+		this.routeTimer = setInterval(check, this.host.timing.routeCheckMs);
+		this.routeTimer.unref?.();
 	}
 	dispose(reason = "closed") {
 		if (this.disposed) return;
 		this.disposed = true;
 		clearTimeout(this.timer);
+		clearInterval(this.routeTimer);
 		if (this.host.attempts.get(this.deviceId) === this) this.host.attempts.delete(this.deviceId);
 		const pc = this.pc;
 		this.pc = null;
@@ -259,8 +368,12 @@ export class P2pHost {
 	 * @param {{ connector:object, importer?:()=>Promise<object>, stun?:string[], log?:(m:string)=>void, timing?:object,
 	 *           feature?:boolean }} o  `feature` = register `p2p` in lib/protocol.js once werift loaded (default true).
 	 */
-	constructor({ connector, importer = loadWerift, stun = DEFAULT_STUN, log = () => {}, timing = {}, feature = true, turnHosts = TURN_HOSTS }) {
+	constructor({ connector, importer = loadWerift, stun = DEFAULT_STUN, log = () => {}, timing = {}, feature = true, turnHosts = TURN_HOSTS, turnAddresses = () => turnNodeAddresses(), ownTurn = () => ownTurnIceServers(), ownTurnAddresses: ownAddrs = () => ownTurnAddresses() }) {
 		this.connector = connector;
+		this.turnAddresses = turnAddresses;
+		/** T-412: the user's own TURN servers (fresh credentials per attempt) and their addresses. */
+		this.ownTurn = ownTurn;
+		this.ownTurnAddresses = ownAddrs;
 		this.turnHosts = turnHosts;
 		this.importer = importer;
 		this.iceServers = stun.length > 0 ? [{ urls: [...stun] }] : [];
@@ -330,6 +443,12 @@ export class P2pHost {
 		}
 		const ours = offerIceServers(ice, this.turnHosts);
 		if (Array.isArray(ice) && ours.length < ice.length) this.log(`p2p: 忽略手机提供的 ${ice.length - ours.length} 个非本服务的 ICE 服务器`);
-		a.run(() => a.offer(sdp, this.werift, ours));
+		let own = [];
+		try {
+			own = this.ownTurn?.() ?? []; // T-412: this computer's own config, never the phone's word
+		} catch {
+			own = [];
+		}
+		a.run(() => a.offer(sdp, this.werift, [...ours, ...own]));
 	}
 }

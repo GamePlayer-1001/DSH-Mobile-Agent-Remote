@@ -9,6 +9,11 @@ import { NOT_HANDLED } from "./route-groups.js";
 
 const services = new WeakMap();
 
+export function terminalBusy(deps) {
+	const service = services.get(deps);
+	return Boolean(service?.attachments.size || service?.owned.size);
+}
+
 /** The plugin instance's terminal service (one per routeDeps), disposed with the plugin. */
 export function terminalServiceOf(deps) {
 	let service = services.get(deps);

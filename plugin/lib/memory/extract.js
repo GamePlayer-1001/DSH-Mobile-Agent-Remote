@@ -17,6 +17,8 @@
  * （"帮我改一下登录页" 是任务，不是关于这个人的事实）。
  */
 
+import { matchLanguages } from "./extract-languages.js";
+
 /** 一条候选记忆。`text` 已去掉触发词，只留事实本身。 */
 /**
  * @typedef {object} MemoryCandidate
@@ -85,7 +87,9 @@ export function extractMemory(raw) {
     if (body.replace(/[^\p{L}\p{N}]/gu, "").length < MIN_TEXT) return null;
     return { text: body, scope, confidence };
   }
-  return null;
+  // T-357：App 的其他语言（含繁体中文），规则在 extract-languages.js，取舍同上。
+  const other = matchLanguages(text);
+  return other ? { text: text.slice(0, MAX_STORED), scope: other.scope, confidence: other.confidence } : null;
 }
 
 /**

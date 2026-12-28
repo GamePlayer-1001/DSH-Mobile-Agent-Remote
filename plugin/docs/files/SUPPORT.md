@@ -6,7 +6,7 @@
 
 ## 使用前
 
-DSH Mobile 连接的是你自己的电脑端 DSH Harness 服务。局域网直连不需要账号；只有可选的公开网络（加密中继）订阅需要登录 Google 或 Apple 账号；这份订阅同时包含导入你自己的人格卡，三张内置人格卡始终免费。请先在电脑端的 DeepSeek Harness 里安装 `@dsh-mobile/mobile-remote` 插件（`npx @deepseek-ai/dsh plugin --profile web add @dsh-mobile/mobile-remote`，再 `npx @deepseek-ai/dsh web --no-open` 启动）；地址和访问口令会打印在终端里，也在 DSH 的 设置 → 连接移动端设备。App 第一次进入连接页时会弹出六步说明（下载安装并登录电脑版 DeepSeek Harness → 添加插件 → 彻底重新启动 → 在「连接移动端设备」页面扫码），之后点连接页的「怎么连接？」或设置页的「怎么连接电脑？」可再看。然后用二维码或手动地址连接。
+DSH Mobile 连接的是你自己的电脑端 DSH Harness 服务。局域网直连不需要账号；只有可选的公开网络（加密中继）订阅需要登录 Google 或 Apple 账号；订阅只包含中继；主屏小组件和导入你自己的人格卡都免费，不需要账号。请先在电脑端的 DeepSeek Harness 里安装 `@dsh-mobile/mobile-remote` 插件（`npx @deepseek-ai/dsh plugin --profile web add @dsh-mobile/mobile-remote`，再 `npx @deepseek-ai/dsh web --no-open` 启动）；地址和访问口令会打印在终端里，也在 DSH 的 设置 → 连接移动端设备。App 第一次进入连接页时会弹出六步说明（下载安装并登录电脑版 DeepSeek Harness → 添加插件 → 彻底重新启动 → 在「连接移动端设备」页面扫码），之后点连接页的「怎么连接？」或设置页的「怎么连接电脑？」可再看。然后用二维码或手动地址连接。
 
 ## 常见问题
 

@@ -7,6 +7,7 @@
  * the same tick, as the other route groups do (./route-groups.js).
  */
 import { sendJson } from "../http-util.js";
+import { OUTSIDE_PANEL_PATH, handleOutsidePanel } from "./outside-panel.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 export const AGENT_HUB_PREFIX = "/agents";
@@ -39,6 +40,7 @@ async function handleSetting(deps, req, res, method) {
 
 export async function handleAgentHubRoutes(deps, req, res, url, rest, method, miss) {
 	if (rest === AGENT_HUB_SETTING_PATH) return handleSetting(deps, req, res, method);
+	if (rest === OUTSIDE_PANEL_PATH) return handleOutsidePanel(deps, req, res, method);
 	if (rest !== AGENT_HUB_PREFIX && !rest.startsWith(`${AGENT_HUB_PREFIX}/`)) {
 		miss.now = true;
 		return NOT_HANDLED;

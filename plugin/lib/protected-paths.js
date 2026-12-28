@@ -28,6 +28,7 @@ import { lstatSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync 
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { mobileRemoteStateDir } from "./auto-config.js";
+import { isSecretName, personalSecretsProtected, secretRoots } from "./secret-paths.js";
 
 const caseInsensitive = process.platform === "darwin" || process.platform === "win32";
 const norm = (p) => (caseInsensitive ? p.normalize("NFC").toLowerCase() : p.normalize("NFC"));
@@ -57,10 +58,44 @@ export function realPathOf(path) {
 	}
 }
 
-/** The protected folders: the DSH home and this plugin's state directory (inside it by default). */
+/**
+ * The protected folders: the DSH home and this plugin's state directory (inside it by default; always the first two,
+ * `protectedFileIds` relies on that), then the personal secret folders and files in the home folder (T-209, D88:
+ * `~/.ssh`, `~/.aws`, ...; lib/secret-paths.js) unless the computer's setting turned them off.
+ */
 export function protectedRoots(env = process.env, home = homedir()) {
 	const dshHome = typeof env.DSH_HOME === "string" && env.DSH_HOME.trim() !== "" ? env.DSH_HOME : join(home, ".dsh");
-	return [dshHome, mobileRemoteStateDir(env, home)].map((root) => realPathOf(root));
+	return [dshHome, mobileRemoteStateDir(env, home)].map((root) => realPathOf(root)).concat(secretRoots(home));
+}
+
+/** The last name of a path, whichever separator spelling it uses (`C:\\Users\\me\\.ssh\\id_rsa` on a Mac too). */
+const lastName = (p) => String(p).split(/[\\/]+/).filter(Boolean).pop() ?? "";
+const slashed = (p) => norm(String(p)).replace(/\\/g, "/").replace(/\/+$/, "");
+
+/**
+ * T-209: a file named like a personal secret (`.env`, `.env.*`, `id_*`, `*.pem`, `*.key`, `*.p12`), anywhere. The name
+ * is checked as spelled and after resolving links (a harmless-looking link to `id_rsa`, or a link called `.env`), with
+ * both separators. A folder is never refused by its name (a project folder called `id_tools` is fine; its files are
+ * checked one by one); a path that does not exist yet (an upload target) is judged by its name alone.
+ */
+function hasSecretName(spelled, real) {
+	if (!personalSecretsProtected()) return false;
+	if (![lastName(spelled), lastName(real)].some((n) => isSecretName(n))) return false;
+	try {
+		return !statSync(real).isDirectory();
+	} catch {
+		return true;
+	}
+}
+
+/** The personal-secret roots again, spelled lexically with `/` (so `~/.ssh\\id_rsa` is refused where `\\` is no separator). */
+function lexicallyUnderSecretRoot(spelled, roots) {
+	if (!personalSecretsProtected()) return false;
+	const s = slashed(spelled);
+	return roots.slice(2).some((root) => {
+		const r = slashed(root);
+		return s === r || s.startsWith(`${r}/`);
+	});
 }
 
 /** `(dev, ino)` of the protected folders that exist. */
@@ -125,6 +160,7 @@ export function isProtectedPath(target, roots = protectedRoots()) {
 	} catch {
 		return true; // A-05: can't tell where it leads, so it is not served
 	}
+	if (hasSecretName(target, real) || lexicallyUnderSecretRoot(target, roots) || lexicallyUnderSecretRoot(real, roots)) return true; // T-209
 	// Fast path: the usual spelling.
 	const r = norm(real);
 	if (roots.some((root) => r === norm(root) || r.startsWith(norm(root).endsWith(sep) ? norm(root) : `${norm(root)}${sep}`))) return true;

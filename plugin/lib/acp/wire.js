@@ -23,23 +23,37 @@
  * lib/index.js's testHook.
  */
 import { ConfigOptionsCache } from "./config-cache.js";
+import { createAgentChoices } from "./agent-choices.js";
 import { sendJson } from "../http-util.js";
 import { registerFeature } from "../protocol.js";
-import { peersOf } from "../peer/index.js";
-import { createAgentCatalog } from "./agents.js";
+import { adapterLoggedIn, createAgentCatalog } from "./agents.js";
 import { createHubSetting } from "./hub-setting.js";
-import { createSessionHub, parseHubSessionId } from "./hub.js";
-import { ADAPTERS, installAdapter, mirrorUrl } from "./install.js";
+import { turnCheckpoints } from "../checkpoints.js"; // T-311
+import { createSessionHub, parseHubSessionId, phoneMayUseMode } from "./hub.js";
+import { ADAPTERS, adapterEntry, installAdapter, mirrorUrl, usableAdapterEntry } from "./install.js";
 import { createParallelRoutes } from "./parallel.js";
+import { createTemplateRuns } from "./template-run.js"; // T-366, T-367
 import { serveResultFile } from "./result-files.js";
 import { ProcessTable } from "./processes.js";
 import { TeamBoard } from "./team.js";
 import { acpDir } from "./registry.js";
-import { createDiscussion } from "./roundtable.js";
-import { hex, sha256 } from "../relay/crypto.js";
+import { handoffMessages } from "./handoff-context.js";
+import { createCollab } from "./collab/index.js"; // T-390: 协同 replaces the team discussion
+import { createCollabRemote } from "./collab/remote/index.js"; // T-390 H3: seats on another computer
+import { peersOf } from "../peer/index.js";
+import { mutualPeerOfDevice } from "../routes/intro.js";
+import { createSession } from "../routes/sessions.js"; // T-390: a DSH seat is a real DSH conversation
+import { dshConversationMessages } from "../conversation-mentions.js";
+import { createDshSource } from "./dsh-source.js"; // T-356
+import { createHandoffStore } from "./handoff-store.js"; // T-356
+import { createOutsideAccess, handleOutsideRoutes } from "./outside.js"; // T-317
 import { AGENT_ID, DSH_AGENT_ID, SwitchStore, visibleTo } from "./switches.js";
+import { quietAllows } from "../quiet-stream.js";
+import { setComputerName } from "./briefs.js"; // T-375: the computer a [dsh-source] line names
+import { createAgentPhoneTools } from "./phone-tools.js";
+import { channelLaunchEnv, composeLaunchEnv, createChannelShares } from "../model-channels.js"; // T-394
 
-export function createAgentHub({ ctx, config, readJson, error, connections, relayPeerOf, relay = () => null, logger = ctx?.logger, dshDefaults, turnResults, onAsk = null, onSettled = null, onDiscussionEvent = null, usageHistory = null }) {
+export function createAgentHub({ ctx, config, readJson, error, connections, relayPeerOf, relay = () => null, logger = ctx?.logger, dshDefaults, turnResults, onAsk = null, onSettled = null, usageHistory = null, onTurnEvent = null, dshReads = null, streamLog = null, onUsageLimit = null, launchEnv = null, notifyPhone = null, phoneParts = [] }) {
 	let test = {};
 	try {
 		test = ctx?.agentHubTest ?? {};
@@ -51,8 +65,11 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 	const hubConfig = setting.resolved;
 	if (hubConfig.enabled !== true) return { enabled: false, setting, handle: async () => {}, pendingFrames: () => [], dispose() {} };
 	const dir = test.dir ?? acpDir();
+	const channelShares = createChannelShares({ dir }); // T-394: which agent uses which model channel (no key in it)
 	const catalog = test.catalog ?? createAgentCatalog({
 		dir,
+		// T-394: an agent started with a model channel needs no login of its own (it is checked at the start).
+		loginCheck: async (id, path, opts) => (channelShares.get(id) ? true : adapterLoggedIn(id, path, opts)),
 		// The health check's process is in the table too (audit 12-01): "connect" off, a revoke or stopping the plugin ends it.
 		track: (client, agentId) => {
 			const entry = processes.add(client, { agentId, origin: "health", deviceId: null });
@@ -61,6 +78,7 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 		},
 	});
 	const configCache = new ConfigOptionsCache({ dir });
+	const choices = createAgentChoices(dir); // T-95 (b): each agent's permission and folder across restarts
 	const mirror = mirrorUrl(hubConfig.npmRegistry);
 	const switches = new SwitchStore({ dir });
 	const processes = new ProcessTable();
@@ -77,12 +95,20 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 		return { kind: kind ?? "nobody", id };
 	});
 	const canSee = (kind, agentId) => visibleTo(kind, switches.get(agentId));
+	let outside = null; // T-317, created with the session hub below
+	/** T-95 (b): a phone's view of the agent's last new-session mode and folder (`folderGone`: stored but unusable now). */
+	const lastChoiceOf = (device, agentId) => {
+		const c = device.kind === "phone" ? choices.hubChoice(agentId, (mode) => phoneMayUseMode(agentId, mode)) : null;
+		return c ? { lastChoice: c } : {};
+	};
 	/** Is a relayed device still paired as what it was when its request came in? (The owner has no id: always.) */
-	const isPaired = test.isPaired ?? ((device) => {
+	const pairedBase = test.isPaired ?? ((device) => {
 		if (!device?.id) return true;
 		const kindOf = relay()?.devices?.kindOf;
 		return typeof kindOf !== "function" || kindOf.call(relay().devices, device.id) === device.kind;
 	});
+	/** T-317: an outside connection is "paired" while it is on and has not been cut. */
+	const isPaired = (device) => (device?.outside ? outside?.isLive(device.id) === true : pairedBase(device));
 	const wantsAgents = (req) => {
 		const h = req?.headers?.["x-dsh-agents"];
 		return (Array.isArray(h) ? h[0] : h) === "1";
@@ -90,12 +116,22 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 
 	/** A frame to the Hub-aware `/events` streams whose device `may` (its kind) hear it. */
 	const sendTo = (may, frame) => {
-		const line = (kind) => `data: ${JSON.stringify(typeof frame === "function" ? frame(kind) : frame)}\n\n`; // a function: per device kind
-		for (const res of connections ?? []) {
+		const frameFor = (res) => { // a function frame: per device kind
 			const kind = wantsAgents(res.req) && deviceOf(res.req ?? {}).kind;
-			if (!kind || !may(kind)) continue;
+			return kind && may(kind) ? (typeof frame === "function" ? frame(kind) : frame) : null;
+		};
+		// T-225: numbered and kept for a stream that reconnects with a cursor (lib/event-stream-log.js); the same
+		// renderer decides again at replay time whether that stream's device may see it.
+		const render = streamLog ? streamLog.keep(frameFor, { type: typeof frame === "function" ? undefined : frame?.type }) : (res) => {
+			const f = frameFor(res);
+			return f ? `data: ${JSON.stringify(f)}\n\n` : null;
+		};
+		for (const res of connections ?? []) {
+			if (res.dshQuiet && typeof frame !== "function" && !quietAllows(frame)) continue; // T-370
+			const text = render(res);
+			if (!text) continue;
 			try {
-				res.write(line(kind));
+				res.write(text);
 			} catch {
 				/* the generic broadcast drops dead streams */
 			}
@@ -121,7 +157,6 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 			hub.leaveTeam(agentId);
 			broadcastPhones({ type: "agent/roundtable-left", agentId, reassign: true });
 		}
-		if (before.roundtable !== now.roundtable) discussion?.switchChanged(agentId, now.roundtable);
 		if (!before.connect && now.connect) void autoInstall(agentId);
 		broadcastPhones({ type: "agent/switches", agentId, switches: now });
 	});
@@ -136,7 +171,6 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 			processes.endDevice(id);
 			processes.endOrigin("health", "device-revoked"); // a health check is shared by the devices that asked for it
 			parallel.revoke(id);
-			discussion?.revoke(id);
 		});
 	};
 	const revokeTimer = setImmediate(attachRevoke); // the relay is created after the hub in lib/index.js
@@ -159,6 +193,7 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 			mirror,
 			spawnImpl: test.spawnImpl,
 			npm: test.npm,
+			...(test.fetchImpl ? { fetchImpl: test.fetchImpl } : {}),
 			signal: installAbort.signal,
 			onProgress: (p) => {
 				const frame = progressFrame(agentId, p);
@@ -167,7 +202,8 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 				for (const fn of job.listeners) fn(frame);
 			},
 		}).then((r) => {
-			if (!r.ok) warn(`adapter install for ${agentId} failed (${r.reason})`);
+			if (!r.ok) warn(`adapter install for ${agentId} failed (${r.reason}${r.detail ? `; ${r.detail}` : ""})`);
+			if (r.ok && !r.already) hub.refreshAdapter(agentId);
 			catalog.forgetHealth(agentId);
 			return r;
 		}).finally(() => installs.delete(agentId));
@@ -179,13 +215,23 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 		try {
 			if (!ADAPTERS[agentId] || installs.has(agentId)) return;
 			const agent = await catalog.get(agentId, { check: false });
-			if (!agent?.command.found || !agent.adapter || agent.adapter.installed || !switches.get(agentId).connect || installs.has(agentId)) return;
+			if (!agent?.command.found || !agent.adapter || adapterEntry(agentId, dir) || !switches.get(agentId).connect || installs.has(agentId)) return;
 			const r = await startInstall(agentId).done;
 			broadcastPhones({ type: "mobile/frame", frame: { type: "agent/install-result", agentId, ok: r.ok, ...(r.ok ? {} : { reason: r.reason }), agent: await catalog.get(agentId, { check: switches.get(agentId).connect }) } });
 		} catch (err) {
 			warn(`automatic adapter install for ${agentId} did not run (${err?.code ?? "error"})`);
 		}
 	}
+
+	/**
+	 * A plugin update moved an adapter's pin: install the new version in the background for the agents the phone may
+	 * use. Until it is there, and when it fails (offline), the older one keeps working; the next start tries again.
+	 */
+	const updateTimer = setImmediate(() => {
+		for (const id of Object.keys(ADAPTERS)) {
+			if (switches.get(id).connect && !adapterEntry(id, dir) && usableAdapterEntry(id, dir)) void autoInstall(id);
+		}
+	});
 
 	async function handleInstall(req, res, agent) {
 		if (!ADAPTERS[agent.id]) return error(res, 400, "no-install", "this agent needs no adapter: it is started with its own command");
@@ -236,10 +282,15 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 			return serveResultFile({ req, res, method, scope, path: url.searchParams.get("path"), diff: sub.endsWith("/diff"), allowed, error });
 		}
 		if (parallel.matches(sub)) return parallel.handle(req, res, url, sub, method, device);
-		if (sub === "/discussion" || sub.startsWith("/discussion/")) {
-			if (!discussion) return error(res, 404, "not-found");
-			return discussion.handle(req, res, url, sub, method, device);
+		if (templateRuns.matches(sub)) return templateRuns.handle(req, res, url, sub, method, device);
+		if (sub === "/outside" || sub === "/outside/cut") return handleOutsideRoutes(outside, { req, res, sub, method, device, readJson, error, isPaired });
+		// T-390: the old team discussion is replaced by 协同 (an old app's calls get a clear answer, never a half-working page).
+		if (sub === "/discussion" || sub.startsWith("/discussion/")) return error(res, collab ? 410 : 404, collab ? "discussion-replaced" : "not-found");
+		if (sub === "/group" || sub.startsWith("/group/")) {
+			if (!collab) return error(res, 404, "not-found");
+			return collab.handle(req, res, url, sub, method, device);
 		}
+		if (sub.startsWith("/collab-remote/")) return collab ? collab.handleRemote(req, res, url, sub, method, device) : error(res, 404, "not-found"); // H3
 		// Writes from a computer device never change anything here (D23).
 		const phoneOnly = () => {
 			if (device.kind === "phone") return false;
@@ -275,7 +326,7 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 		if (sub === "" || sub === "/") {
 			if (method !== "GET" && method !== "HEAD") return error(res, 405, "method-not-allowed");
 			const all = await catalog.list({ refresh: device.kind === "phone" && url.searchParams.get("refresh") === "1", check: (id) => canSee(device.kind, id) });
-			const agents = all.filter((a) => canSee(device.kind, a.id)).map((a) => ({ ...a, switches: switches.get(a.id), ...(configCache.get(a.id) ? { configOptions: configCache.get(a.id) } : {}) }));
+			const agents = all.filter((a) => canSee(device.kind, a.id)).map((a) => ({ ...a, switches: switches.get(a.id), ...(configCache.get(a.id) ? { configOptions: configCache.get(a.id) } : {}), ...lastChoiceOf(device, a.id) }));
 			return sendJson(res, 200, { ok: true, agents, dsh: { switches: switches.get(DSH_AGENT_ID) }, registry: catalog.registrySource });
 		}
 		const install = /^\/([^/]+)\/install$/.exec(sub);
@@ -291,6 +342,7 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 
 	const api = {
 		enabled: true,
+		get installing() { return installs.size > 0; },
 		catalog,
 		switches,
 		processes,
@@ -307,16 +359,28 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 			const session = parseHubSessionId(frame.sessionId);
 			return !session || (wantsAgents(req) && canSeeResult(deviceOf(req).kind, session.agentId));
 		},
+		/**
+		 * T-402: the sessions whose turn runs, shaped as `/bootstrap` lists DSH's own agents. The app takes that list as
+		 * the whole truth (dsh-mobile-app/lib/store.dart `_syncAgentStatus`): a session it leaves out loses its stop
+		 * button at every reconnect, return to the foreground or refresh, while its turn still runs.
+		 */
+		runningRows(req) {
+			const { kind } = deviceOf(req);
+			if (kind === "computer") return [];
+			return [...hub.sessions.values()].filter((s) => s.turnRunning && !s.client?.exited && !s.endReason && canSee(kind, s.agentId))
+				.map((s) => ({ id: s.id, sessionId: s.id, status: "running", hasPending: s.approvals.size + s.questions.size > 0, title: s.title || "" }));
+		},
 		/** For an `/events` stream that just connected: the unsettled approval and question cards it would have heard. */
 		pendingFrames(req) {
 			if (!wantsAgents(req)) return [];
 			const { kind } = deviceOf(req);
-			return [...hub.pendingFrames(kind), ...(kind === "phone" ? discussion?.pendingFrames() ?? [] : [])];
+			return hub.pendingFrames(kind);
 		},
 		handle,
 		dispose() {
 			installAbort.abort();
 			clearImmediate(revokeTimer);
+			clearImmediate(updateTimer);
 			offSwitch();
 			switches.stop();
 			offRevoke?.();
@@ -329,47 +393,139 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 	const discussionOn = hubConfig.roundtable === true;
 	const board = teamOn || discussionOn ? new TeamBoard({ dir }) : null;
 	const maxProcesses = test.maxProcesses ?? Math.max(1, Number(hubConfig.maxProcesses) || 8);
-	const localName = () => relay()?.name ?? config.relay?.name ?? "Computer";
-	// F1: what another computer calls this one (lib/peer/index.js: the fingerprint of the key in its pairing link), so a phone can tell them apart.
-	const ownId = () => test.ownId ?? (relay()?.identity?.x?.pub ? hex(sha256(relay().identity.x.pub)).slice(0, 16) : null);
-	const discussion = discussionOn ? createDiscussion({
-		onAsk: (a) => { test.onDiscussionAsk?.(a); return onAsk?.(a); },
-		onNotify: (n) => { test.onDiscussionNotify?.(n); return onDiscussionEvent?.(n); },
-		ctx, config, defaults: dshDefaults, board, catalog, switches, canSee, isPaired, processes, maxProcesses,
-		peers: test.peers ?? (() => peersOf(localName(), config.p2p?.stun)), localName, ownId, phones: broadcastPhones, error, sharedGit: test.sharedGit,
-	}) : null;
+	setComputerName(() => relay()?.name ?? config.relay?.name); // else the host name
+	let collab = null; // T-390, made below once the Hub exists
 	api.discussionEnabled = discussionOn;
 	api.setting = setting;
-	api.discussionBusy = () => discussion?.busy() === true;
+	api.discussionBusy = () => collab?.busy() === true;
+	const unregisterCollab = discussionOn ? ((a, b, c) => () => (a(), b(), c()))(registerFeature("collab"), registerFeature("collab-board"), registerFeature("collab-mentions")) : () => {}; // collab-mentions: the group @ picker's Files and Conversations tabs
+	// T-390 H3: seats on another computer, behind its own switch (off until checked on two real computers).
+	const remoteOn = discussionOn && (hubConfig.collabRemote === true || test.collabRemote != null);
+	const unregisterRemote = remoteOn ? registerFeature("collab-remote") : () => {};
 	const unregisterTeam = teamOn ? registerFeature("agent-delegate") : () => {};
 	const unregisterParallel = registerFeature("agent-parallel");
 	const unregisterReviewTogether = registerFeature("agent-review-together");
 	const unregisterRunResults = registerFeature("agent-run-results");
+	const unregisterTemplateSteps = registerFeature("agent-template-steps"); // T-366, T-367 (lib/acp/template-run.js)
+	const unregisterFullAuto = registerFeature("agent-full-auto"); // T-241
+	const unregisterHandoffWait = registerFeature("agent-handoff-wait"); // T-356
+	const unregisterHandoffDsh = registerFeature("agent-handoff-dsh"); // T-356
+	const phoneTools = phoneParts.length > 0 ? createAgentPhoneTools(phoneParts) : null; // T-365
 	const hub = createSessionHub({
+		receipts: () => api.receipts,
 		team: teamOn ? { board, maxDelegations: test.maxDelegations ?? hubConfig.maxDelegations, delegationsPerHour: test.delegationsPerHour, now: test.teamNow, waitMs: test.delegateWaitMs } : null,
 		catalog, processes, canSee, isPaired, canOpenCwd: (cwd) => parallel.canOpen(cwd), broadcastAgent, broadcastPhones, readJson, error, logger,
 		idleMs: test.idleMs ?? Math.max(1, Number(hubConfig.idleMinutes) || 15) * 60_000,
 		turnMs: test.turnMs,
+		handoffTokens: hubConfig.handoffTokens, // T-310: the context budget when work moves to another agent
+		handoffs: createHandoffStore(dir), // T-356
+		acpV2: hubConfig.acpV2 === true, // T-313: offer ACP v2 (off by default; lib/acp/client.js says why)
 		maxProcesses,
 		clientFactory: test.clientFactory,
-		respondDiscussion: discussion?.respond,
 		turnResults: config.turnResult?.enabled !== false ? turnResults : null,
+		checkpoints: Object.keys(test).length ? test.checkpoints ?? null : turnCheckpoints, // T-311 (lib/checkpoints.js); tests opt in
 		configCache,
+		choices,
 		onAsk,
 		onTurnUsage: usageHistory ? (u) => usageHistory.recordAcpTurn(u) : null,
 		onSettled, // T-130 (2): an approval settled, so a pushed notice can be cleared
+		onTurnEvent: phoneTools ? (s, e) => { phoneTools.onTurn(s, e); onTurnEvent?.(s, e); } : onTurnEvent, // T-333; T-365
+		notifyTool: notifyPhone?.agentTool ?? null, // T-356: `notify_phone` for its sessions (lib/notify-phone.js)
+		phoneTools, // T-365: the phone tools DSH's own agent has (lib/acp/phone-tools.js)
+		launchEnv: composeLaunchEnv(launchEnv, channelLaunchEnv({ ctx, shares: channelShares, logger })), // T-316 account folder; T-394 channel
+		onUsageLimit, // T-309 rule 5: a used-up quota goes to the quota row (lib/quota/service.js noteLimit)
+		dshSource: dshReads ? (id) => createDshSource({ ctx, ...dshReads() })(id) : null, // T-356: "Continue with X" in a DSH chat
+		dshConversation: dshReads ? (id) => dshConversationMessages({ ctx, ...dshReads() }, id) : null, // T-212: a DSH session's messages for an `@` conversation reference (lib/conversation-mentions.js)
 		thumbs: () => config?.attachmentThumbs?.enabled !== false, // T-129
 	});
 	const parallel = createParallelRoutes({ hub, catalog, canSee, isPaired, error, dir });
+	const templateRuns = createTemplateRuns({ hub, catalog, canSee, isPaired, error, readJson });
+	// T-390 (协同): one group thread on this computer; its seats are this Hub's sessions and real DSH conversations.
+	collab = discussionOn ? createCollab({
+		dir, hub, catalog, canSee, isPaired, error, readJson, phones: broadcastPhones, board, logger, runner: test.collabRunner,
+		deps: () => api.routeDeps ?? null, createSession: test.collabRunner ? null : createSession, handoffTokens: hubConfig.handoffTokens,
+		remote: remoteOn ? test.collabRemote ?? createCollabRemote({
+			dir, logger, peers: () => peersOf(relay()?.name ?? config.relay?.name, config.p2p?.stun), base: () => `${api.routeDeps?.basePath ?? ""}/api`,
+			peerOf: (device) => (api.routeDeps ? mutualPeerOfDevice(api.routeDeps, device.id) : null),
+			agents: async () => (await catalog.list({ check: (id) => canSee("computer", id) })).filter((a) => canSee("computer", a.id)).map((a) => ({ id: a.id, name: a.name })),
+		}) : null,
+		// The @ picker's conversations: as for a chat (T-212), an Agent Hub session the device may see, else a DSH one.
+		readConversation: (ref, device) => (ref.id.startsWith("acp:") ? hub.conversationMessages(ref.id, device) : dshReads ? dshConversationMessages({ ctx, ...dshReads() }, ref.id) : null),
+	}) : null;
+	api.collab = collab;
+	api.dshEvent = (session, event) => collab?.dshEvent(session, event); // lib/index.js: every DSH session event
+	// T-317: the outside MCP endpoint (loopback, off unless turned on at the computer); its connections act as phones.
+	const handleAs = async (req, res, url, sub, method, device) => {
+		const leave = api.enterWork?.();
+		if (leave === null) return error(res, 409, "update-running");
+		try { return await hub.handle(req, res, url, sub, method, device); }
+		finally { leave?.(); }
+	};
+	outside = createOutsideAccess({ dir: test.outsideDir ?? dir, handleAs, sessions: hub.sessions, canSee, catalog, processes, logger, watchMs: test.outsideWatchMs });
+	api.outside = outside;
 	api.parallelSwept = parallel.swept;
+	api.parallelBusy = () => parallel.busy() || templateRuns.busy(); // an update waits for template runs too
 	api.sessions = hub.sessions;
+	api.channelShares = channelShares; // T-394 (lib/routes/model-channels.js)
+	/** T-394: the agents installed here, by id and shown name, without starting any (the last health result only). */
+	api.installedAgents = async () => (await catalog.list({ check: () => false, cached: true })).map((a) => ({ id: a.id, name: a.name ?? a.id }));
+	api.endIdle = (ids) => hub.endIdle(ids); // T-316: an account switch moves the agent's idle sessions
 	api.answerFromPush = (approvalId, outcome) => hub.answerFromPush(approvalId, outcome);
 	api.stopFromPush = (sessionId, turn) => hub.stopFromPush(sessionId, turn); // T-131
+	/** T-333: resume a turn a restart cut off (lib/routes/interrupted.js). Phones only. */
+	api.maySend = (req, id) => {
+		const device = deviceOf(req);
+		return device.kind === "phone" && hub.maySend(id, device);
+	};
+	api.resumeTurn = (req, id, cwd, text) => {
+		const device = deviceOf(req);
+		if (device.kind !== "phone") throw Object.assign(new Error("phones only"), { status: 403, code: "device-not-allowed" });
+		return hub.resumeTurn(id, cwd, text, device);
+	};
 	api.sendFromPush = (sessionId, text) => hub.sendFromPush(sessionId, text);
 	/** T-137: `/session-search` also looks in the Hub's held histories (lib/host-session-search.js). */
-	api.searchHistory = (req, query, limit) => {
+	api.searchHistory = (req, query, limit, opts) => {
 		const device = deviceOf(req);
-		return device.kind === "nobody" ? [] : hub.searchHistory(query, device, limit);
+		return device.kind === "nobody" ? [] : hub.searchHistory(query, device, limit, opts);
+	};
+	/** T-212: an Agent Hub conversation's messages for an `@` reference from a DSH session (lib/routes/send.js). */
+	api.conversationMessages = (req, id) => {
+		const device = deviceOf(req);
+		return device.kind === "nobody" ? null : hub.conversationMessages(id, device);
+	};
+	/** T-337: a session's history for a copy into DSH (lib/routes/session-import.js); phones only. */
+	api.historyForImport = (req, id, cwd) => {
+		const device = deviceOf(req);
+		if (device.kind !== "phone") throw Object.assign(new Error("phones only"), { status: 403, code: "device-not-allowed" });
+		return hub.historyForImport(id, cwd, device);
+	};
+	/**
+	 * T-356: an agent's session handed to DSH ("Continue with DSH"): the same history as above, cut to the hand-off
+	 * budget and rules (lib/acp/handoff-context.js handoffMessages); refused while a turn runs.
+	 */
+	api.historyForHandoff = async (req, id, cwd) => {
+		const read = await api.historyForImport(req, id, cwd);
+		if (read.running) throw Object.assign(new Error("turn-running"), { status: 409, code: "turn-running" });
+		return { ...read, messages: handoffMessages(read.events, { budgetTokens: hubConfig.handoffTokens }) };
+	};
+	api.importFailure = (res, err, id) => hub.failure(res, err, parseHubSessionId(id)?.agentId ?? "agent");
+	/** T-212 (2): side questions on Agent Hub sessions (lib/side-question.js). */
+	api.sideQuestionSupport = (req, id) => {
+		const device = deviceOf(req);
+		return device.kind === "phone" ? hub.sideQuestionSupport(id, device) : { available: false, reason: "device-not-allowed" };
+	};
+	api.sideQuestion = (req, id, text) => {
+		const device = deviceOf(req);
+		if (device.kind !== "phone") throw Object.assign(new Error("phones only"), { status: 403, code: "device-not-allowed" });
+		return hub.sideQuestion(id, text, device);
+	};
+	api.sideQuestionAnswer = (req, id) => {
+		const device = deviceOf(req);
+		return device.kind === "nobody" ? null : hub.sideQuestionAnswer(id, device);
+	};
+	api.sideQuestionDrop = (req, id) => {
+		const device = deviceOf(req);
+		if (device.kind === "phone") hub.sideQuestionDrop(id, device);
 	};
 	/** `/attachment` with an `acp:` session id (lib/routes/send.js): images of a Hub session. */
 	api.attachment = (req, res, sessionId, attachmentId) => {
@@ -381,12 +537,20 @@ export function createAgentHub({ ctx, config, readJson, error, connections, rela
 	let disposed = false;
 	api.dispose = () => {
 		disposed = true;
+		outside.dispose();
 		parallel.dispose();
-		discussion?.dispose();
+		void templateRuns.dispose();
+		collab?.dispose();
+		unregisterCollab();
+		unregisterRemote();
 		hub.endAll();
 		unregisterParallel();
 		unregisterReviewTogether();
 		unregisterRunResults();
+		unregisterTemplateSteps();
+		unregisterFullAuto();
+		unregisterHandoffWait();
+		unregisterHandoffDsh();
 		unregisterTeam();
 		disposeBase();
 	};

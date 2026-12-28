@@ -65,3 +65,11 @@ export function doingOf(s) {
 	if (!title) title = s.events?.findLast?.((e) => e.type === "tool/call")?.data?.name ?? null;
 	return typeof title === "string" && title.trim() ? clamp(title.replace(/\s+/g, " ").trim(), MAX_DOING) : null;
 }
+
+/** The first card a step's session waits on, shaped for the progress screen (D73; also T-367's template steps). */
+export function pendingOf(s) {
+	for (const { frame: f } of s?.approvals?.values() ?? []) {
+		return { approvalId: f.approvalId, toolName: f.toolName, reason: f.reason, options: f.options, ...(f.risk && { risk: f.risk }), ...(f.plan && { plan: true }) };
+	}
+	return null;
+}

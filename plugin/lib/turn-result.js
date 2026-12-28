@@ -38,6 +38,7 @@ import { FILTER_CONFIG_RE, GIT_SAFE_ARGS, filterOverrides, gitEnv, resolveGit } 
 import { isProtectedPath } from "./protected-paths.js";
 import { resultFileScope } from "./acp/result-files.js";
 import { inferCheckOutcome } from "./check-output.js";
+import { turnCheckpoints } from "./checkpoints.js"; // T-311
 
 export const FRAME_TYPE = "turn/result";
 export const MAX_FILES = 200;
@@ -742,7 +743,7 @@ export function summaryText(s) {
  * DSH session events → tracker. `blocksToText` turns message content into text (lib/timeline.js).
  * Subagent sessions are part of their parent's turn and get no card.
  */
-export function dshEventAdapter(tracker, { blocksToText, onToolCall }) {
+export function dshEventAdapter(tracker, { blocksToText, onToolCall, checkpoints = turnCheckpoints }) {
 	const owners = new Map(); // subagent session id -> the top-level turn it works for (T-122)
 	return (session, event) => {
 		const key = session?.id;
@@ -764,6 +765,7 @@ export function dshEventAdapter(tracker, { blocksToText, onToolCall }) {
 		switch (event.type) {
 			case "turn/start":
 				tracker.start({ key, cwd: session.header?.cwd, turn: d.turn });
+				void checkpoints?.turnStart({ sessionId: key, cwd: session.header?.cwd, turn: d.turn }); // T-311
 				break;
 			case "tool/call":
 				tracker.toolCall({ key, callId: d.callId, name: d.name, args: d.arguments });
@@ -793,6 +795,7 @@ export function dshEventAdapter(tracker, { blocksToText, onToolCall }) {
 			}
 			case "turn/end":
 				void tracker.end({ key, turn: d.turn, reason: d.reason?.kind });
+				void checkpoints?.turnEnd({ sessionId: key, turn: d.turn, cwd: session.header?.cwd, endSeq: event.seq }); // T-311
 				break;
 			default:
 				break;

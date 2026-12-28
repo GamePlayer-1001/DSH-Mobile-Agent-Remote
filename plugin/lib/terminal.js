@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mobileRemoteStateDir } from "./auto-config.js";
+import { isSshAlias, listSshHosts, sshLauncher } from "./ssh-hosts.js";
 import { isProtectedPath } from "./protected-paths.js";
 import { isEndpointUnavailable } from "./rpc-adapter.js";
 
@@ -451,6 +452,7 @@ export function createTerminalService(deps, { stateDir, now = () => Date.now() }
 				const sessionId = sessionOf(url.searchParams.get("sessionId"));
 				return send(res, 200, { ok: true, ...(await environment(sessionId)), limits: publicLimits(cfg) });
 			}
+			if (sub === "/ssh-hosts" && get) return send(res, 200, { ok: true, hosts: listSshHosts(deps.sshHome) });
 			if (sub === "/list" && get) {
 				const sessionId = sessionOf(url.searchParams.get("sessionId"));
 				const list = await invoke("terminal/list", { sessionId });
@@ -472,7 +474,14 @@ export function createTerminalService(deps, { stateDir, now = () => Date.now() }
 				const env = await invoke("terminal/environment", { agentId: sessionId });
 				// The shell starts in the session's folder; never inside DSH's or this plugin's key folders (T-62).
 				if (typeof env?.cwd === "string" && env.cwd !== "" && isProtectedPath(env.cwd)) throw new TerminalHttpError(403, "path-protected");
-				const request = { id, cols: b.cols, rows: b.rows, ...(typeof b.shellPath === "string" && b.shellPath !== "" ? { shellPath: b.shellPath.slice(0, 1024) } : {}) };
+				let shellPath = typeof b.shellPath === "string" && b.shellPath !== "" ? b.shellPath.slice(0, 1024) : "";
+				if (b.sshHost !== undefined) {
+					// T-243: ssh to a host from the computer's own ~/.ssh/config; the phone names only the alias.
+					const launcher = isSshAlias(b.sshHost) ? sshLauncher(b.sshHost, { home: deps.sshHome, stateDir: deps.sshStateDir }) : null;
+					if (!launcher) throw new TerminalHttpError(400, "bad-request");
+					shellPath = launcher;
+				}
+				const request = { id, cols: b.cols, rows: b.rows, ...(shellPath !== "" ? { shellPath } : {}) };
 				const info = await invoke("terminal/create", { agentId: sessionId, request });
 				if (!setting.enabled || deps.relay?.devices?.kindOf?.(device) !== "phone") {
 					// Switched off or revoked while DSH was starting it.

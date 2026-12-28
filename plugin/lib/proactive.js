@@ -22,7 +22,8 @@
  *
  * 状态文件 `<状态目录>/proactive.json`：与口令、记忆库同在状态目录下，只在本机。
  */
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 /** 默认 tick 间隔。60s 够用：主动消息的精度本来就是分钟级。 */
@@ -157,11 +158,18 @@ export function emptyState() {
  * 直接覆盖写会在断电/进程被杀时留下半截 JSON，下次启动就丢掉"今天已经发了 3 条"
  * 这个事实，于是用户当天被多发几条。rename 在同一文件系统上是原子的。
  */
-export function writeState(file, state) {
+export function writeState(file, state, indent = 2) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  renameSync(tmp, file);
+  const tmp = `${file}.${randomUUID()}.tmp`;
+  const fd = openSync(tmp, "wx", 0o600);
+  try {
+    try { writeFileSync(fd, JSON.stringify(state, null, indent)); }
+    finally { closeSync(fd); }
+    renameSync(tmp, file);
+  } catch (err) {
+    try { unlinkSync(tmp); } catch { /* The original error is the one to report. */ }
+    throw err;
+  }
 }
 
 /**

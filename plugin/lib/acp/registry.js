@@ -1,7 +1,8 @@
 /**
  * The official ACP registry, and which of its agents are installed on this computer (T-88, plan §5.13, D22).
  *
- * Agents come from the registry, never from a hard-coded list (D22). The registry is read from its CDN at most once
+ * Agents come from the registry (D22), plus the few ACP agents the protocol's own agents page lists outside it
+ * (`EXTRA_AGENTS`, 2026-12-11). Sources: docs/research/acp/agent-catalogue-2026-12-11.md. The registry is read from its CDN at most once
  * a day and cached in `~/.dsh/acp/registry.json`; offline (or when the CDN answers nonsense) the last cache is used,
  * and without one the snapshot bundled with the plugin (`registry-snapshot.json`, made by
  * tools/acp-registry-snapshot.mjs). Fetching it sends nothing about this computer: a plain GET of a public file.
@@ -17,9 +18,9 @@
  * with the plugin (`trusted`); an id that is not in it is not listed at all. Even there, a name that is a shell or an
  * interpreter is never looked up, and only the environment keys in `SAFE_ENV_KEYS` are passed on.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const REGISTRY_URL = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json";
@@ -55,7 +56,16 @@ export const COMMAND_HINTS = Object.freeze({
 	"grok-build": { commands: ["grok"] },
 	qoder: { commands: ["qodercli"] },
 	"codebuddy-code": { commands: ["codebuddy"] },
-	"kimi-code": { commands: ["kimi-code"] },
+	// Kimi Code's npm package installs `kimi` (and so did the legacy Kimi CLI); both start with `kimi acp`: listed once.
+	"kimi-code": { commands: ["kimi-code", "kimi"] },
+	kimi: { commands: [] },
+	// 2026-12-11: npm `bin` names (registry.npmjs.org/<package>/latest) where the package's own name is not the command.
+	kilo: { commands: ["kilo", "kilocode"] }, // @kilocode/cli: "cli" alone would match any unrelated `cli`
+	dirac: { commands: ["dirac"] }, // dirac-cli
+	"minion-code": { commands: ["mcode", "minion-code"] }, // `mcode acp`: agentclientprotocol.com/get-started/agents
+	// Binary archives named per platform (`duo-darwin-arm64`, `pool-darwin-arm64`); the installed command drops the suffix.
+	"gitlab-duo": { commands: ["duo"] }, // @gitlab/duo-cli; docs.gitlab.com/user/gitlab_duo_cli/use/ (ACP client)
+	poolside: { commands: ["pool"] }, // github.com/poolsideai/pool
 	kiro: { commands: ["kiro-cli"] },
 	"cortex-code": { commands: ["cortex"] },
 	"mistral-vibe": { commands: ["vibe-acp"] },
@@ -69,6 +79,26 @@ export const COMMAND_HINTS = Object.freeze({
 const ALTERNATE_COMMANDS = Object.freeze({
 	"antigravity-acp": [{ command: "agy", args: ["acp"] }],
 });
+
+/**
+ * ACP agents that are not in the registry but are listed, with their ACP command, on the protocol's own agents page
+ * (https://agentclientprotocol.com/get-started/agents, "Manual setup", read 2026-12-11). Only maintained coding agents
+ * whose own CLI speaks ACP and runs on the user's own login or provider key; each cites its maker's ACP docs.
+ * Not taken: projects without a documented command, the `cmd acp` of Command Code (a Windows shell name), gateways
+ * and launchers that need a config file (Docker Agent, OpenClaw), and small personal projects.
+ * These are part of the trusted table (bundled with the plugin, like the snapshot); a registry entry with the same id
+ * wins. docs/research/acp/agent-catalogue-2026-12-11.md has the full list and the reasons.
+ */
+export const EXTRA_AGENTS = Object.freeze([
+	// https://hermes-agent.nousresearch.com/docs/user-guide/features/acp
+	{ id: "hermes-agent", name: "Hermes Agent", version: "", description: "Nous Research's agent", distribution: { binary: { any: { cmd: "hermes", args: ["acp"], env: {} } } } },
+	// https://docs.openhands.dev/openhands/usage/run-openhands/acp
+	{ id: "openhands", name: "OpenHands", version: "", description: "OpenHands CLI", distribution: { binary: { any: { cmd: "openhands", args: ["acp"], env: {} } } } },
+	// https://github.com/AntigmaLabs/ante/tree/main/ante-acp
+	{ id: "ante", name: "Ante", version: "", description: "Antigma Labs' coding agent", distribution: { binary: { any: { cmd: "ante", args: ["acp"], env: {} } } } },
+	// https://github.com/muvon/octomind/blob/master/doc/integration/02-acp-protocol.md
+	{ id: "octomind", name: "Octomind", version: "", description: "Muvon's coding agent", distribution: { binary: { any: { cmd: "octomind", args: ["acp"], env: {} } } } },
+].map((a) => Object.freeze({ ...a, extra: true })));
 
 /** Commands we never start as an agent, whatever a registry says: shells, interpreters and launchers. */
 const REFUSED_COMMANDS = Object.freeze(new Set([
@@ -182,12 +212,21 @@ function extraCandidates(name, { home = homedir(), platform = process.platform }
 		const local = join(home, "AppData", "Local");
 		return [join(local, "Programs", "ChatGPT", "resources", "codex-cli", "bin", "codex.exe")];
 	}
+	// Grok's own installer puts it in ~/.grok/bin and leaves PATH to the shell profile.
+	if (name === "grok") return [join(home, ".grok", "bin", platform === "win32" ? "grok.exe" : "grok")];
 	return [];
 }
 
+/**
+ * A file this user can run: on Windows any file (PATHEXT already decides), elsewhere it must also be executable,
+ * so a stray non-executable file with an agent's name does not count as an installed agent.
+ */
 const isFile = (p) => {
 	try {
-		return statSync(p).isFile();
+		if (!statSync(p).isFile()) return false;
+		if (process.platform === "win32") return true;
+		accessSync(p, fsConstants.X_OK);
+		return true;
 	} catch {
 		return false;
 	}
@@ -201,7 +240,10 @@ export function findCommand(name, { env = process.env, home = homedir(), platfor
 	if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return null;
 	const sep = platform === "win32" ? ";" : platform === process.platform ? delimiter : ":";
 	const pathVar = env.PATH ?? env.Path ?? "";
-	const dirs = [...pathVar.split(sep).filter(Boolean), ...commonBinDirs({ env, home, platform })];
+	// T-222 sign-off S5: only absolute folders. A relative PATH entry (`.`, `bin`) means a folder under whatever the
+	// plugin's working folder is, and the command found there is then started in another folder (the server's cwd).
+	const absolute = platform === "win32" ? win32.isAbsolute : posix.isAbsolute;
+	const dirs = [...pathVar.split(sep).filter(Boolean), ...commonBinDirs({ env, home, platform })].filter((d) => absolute(d));
 	// Windows: only what CreateProcess can start (PATHEXT), like `where`. npm's folders also hold an extensionless sh
 	// script next to `claude.cmd`; that one is not a command there (audit F3). A name that already has the extension is fine.
 	const pathExt = String(env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean).map((e) => e.toLowerCase());
@@ -274,10 +316,15 @@ export async function loadRegistry({ dir = acpDir(), fetchImpl = globalThis.fetc
 }
 
 let snapshotAgents;
-/** The bundled snapshot's entries by id: the only source of command names, arguments and environment. */
+/**
+ * The bundled snapshot's entries, plus `EXTRA_AGENTS` (ids the snapshot lacks): the only source of command names,
+ * arguments and environment.
+ */
 export function trustedAgents(file = SNAPSHOT_FILE) {
 	if (file === SNAPSHOT_FILE && snapshotAgents) return snapshotAgents;
-	const agents = loadSnapshot(file)?.agents ?? [];
+	const snap = loadSnapshot(file)?.agents ?? [];
+	const ids = new Set(snap.map((a) => a.id));
+	const agents = [...snap, ...EXTRA_AGENTS.filter((a) => !ids.has(a.id))];
 	if (file === SNAPSHOT_FILE) snapshotAgents = agents;
 	return agents;
 }
@@ -291,7 +338,10 @@ export function trustedAgents(file = SNAPSHOT_FILE) {
 export function matchInstalled(agents, opts = {}) {
 	const trusted = new Map((opts.trusted ?? trustedAgents()).map((a) => [a.id, a]));
 	const out = [];
-	for (const remote of agents) {
+	// Trusted agents outside the registry (EXTRA_AGENTS) are matched too: no registry lists them.
+	const listed = new Set(agents.map((a) => a?.id));
+	const extras = [...trusted.values()].filter((a) => a.extra && !listed.has(a.id));
+	for (const remote of [...agents, ...extras]) {
 		const entry = trusted.get(remote?.id);
 		if (!entry) continue; // discovered, but we have no trusted way to start it
 		const { commands, adapter } = commandsFor(entry);
@@ -319,6 +369,7 @@ export function matchInstalled(agents, opts = {}) {
 				}
 			}
 		}
+		if (!commandPath && entry.extra && !listed.has(entry.id)) continue; // an extra is reported only when installed
 		out.push({
 			id: entry.id, name: remote.name || entry.name, version: remote.version || entry.version, description: remote.description || entry.description, adapter,
 			commandName: commandName ?? commands[0], commandPath, launch: launch ?? nativeLaunch(entry, opts.registryPlatform),

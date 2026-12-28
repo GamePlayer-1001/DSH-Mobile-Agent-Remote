@@ -7,6 +7,7 @@
  */
 import { redactPathText, requestAbort } from "../api-helpers.js";
 import { requireGet, sendJson } from "../http-util.js";
+import { hasPagedRead, readHistoryWindow } from "../session-pages.js";
 import { detailEventFor, isDetailVisibleType, isTimelineRecord, summarizeEvent } from "../timeline.js";
 import { EVENT_DETAIL_MAX_BYTES, TURN_OUTLINE_TIMEOUT_MS, classifyEventDetailReadError, classifyTurnOutlineReadError, raceWithDeadline, turnOutlineStateOf } from "../turn-outline.js";
 import { NOT_HANDLED } from "./route-groups.js";
@@ -114,29 +115,6 @@ export async function handleHistoryRoutes(deps, req, res, url, rest, method, mis
 		if (!sessions) return error(res, 503, "sessions-unavailable");
 		let session = sessions.get(sessionId);
 		let degraded = false;
-		// 休眠会话（持久化但未激活）：用 sessionQuery.readSession 读完整日志，不激活。
-		// 读取错误按 loadDormantSession 分类：不存在才 404；损坏/读取失败返回
-		// 明确 500；已知核心缺陷（seeded 前缀校验）降级 readSurface 打开并标记。
-		if (!session) {
-			const query = ctx.get("sessionQuery");
-			if (query?.readSession) {
-				const loaded = await loadDormantSession(query, sessionId);
-				if (loaded.notFound) return error(res, 404, "session-not-found");
-				if (loaded.corrupt) {
-					ctx.logger.warn?.(`mobile-remote: 休眠会话损坏（${sessionId}）：${failureDetail(loaded.error)}`);
-					return error(res, 500, "session-corrupt", "存储的会话存在但回放校验失败");
-				}
-				if (loaded.failed) {
-					ctx.logger.warn?.(`mobile-remote: 休眠会话读取失败（${sessionId}）：${failureDetail(loaded.error)}（${loaded.error?.code ?? "unknown"}）`);
-					return error(res, 500, "session-read-failed", "会话存在但历史读取失败");
-				}
-				if (loaded.ok) {
-					session = { events: loaded.snapshot.events };
-					degraded = loaded.degraded === true;
-				}
-			}
-		}
-		if (!session) return error(res, 404, "session-not-found");
 		const afterParam = url.searchParams.get("after");
 		const beforeParam = url.searchParams.get("before");
 		const parseCursor = (raw, label) => {
@@ -159,6 +137,38 @@ export async function handleHistoryRoutes(deps, req, res, url, rest, method, mis
 		const limitValue = limitRaw === null ? 500 : Number(limitRaw);
 		if (!Number.isSafeInteger(limitValue) || limitValue < 1) return error(res, 400, "bad-request", "limit must be a positive integer");
 		const limit = Math.min(limitValue, 1000);
+		// 休眠会话（持久化但未激活）：用 sessionQuery.readSession 读完整日志，不激活。
+		// 读取错误按 loadDormantSession 分类：不存在才 404；损坏/读取失败返回
+		// 明确 500；已知核心缺陷（seeded 前缀校验）降级 readSurface 打开并标记。
+		let windowed = null;
+		if (!session) {
+			const query = ctx.get("sessionQuery");
+			if (hasPagedRead(query)) {
+				// T-234 (3): read this page only (the host's light index, then the events of the window), never the whole log.
+				try {
+					windowed = await readHistoryWindow(query, sessionId, { after, before, limit });
+				} catch (err) {
+					ctx.logger.warn?.(`mobile-remote: paged history read failed (${sessionId}): ${failureDetail(err)}; reading the whole log`);
+				}
+			}
+			if (!windowed && query?.readSession) {
+				const loaded = await loadDormantSession(query, sessionId);
+				if (loaded.notFound) return error(res, 404, "session-not-found");
+				if (loaded.corrupt) {
+					ctx.logger.warn?.(`mobile-remote: 休眠会话损坏（${sessionId}）：${failureDetail(loaded.error)}`);
+					return error(res, 500, "session-corrupt", "存储的会话存在但回放校验失败");
+				}
+				if (loaded.failed) {
+					ctx.logger.warn?.(`mobile-remote: 休眠会话读取失败（${sessionId}）：${failureDetail(loaded.error)}（${loaded.error?.code ?? "unknown"}）`);
+					return error(res, 500, "session-read-failed", "会话存在但历史读取失败");
+				}
+				if (loaded.ok) {
+					session = { events: loaded.snapshot.events };
+					degraded = loaded.degraded === true;
+				}
+			}
+		}
+		if (!session && !windowed) return error(res, 404, "session-not-found");
 		// 表面事件过滤统一走 isTimelineRecord（黑名单）：token 级 assistant/chunk、
 		// request/header|context、compaction/重建元数据等内部记录不下发；其余未知可见
 		// 事件必须保留，不能因为 App 尚未认识就静默丢弃（timeline 契约要求，
@@ -167,10 +177,13 @@ export async function handleHistoryRoutes(deps, req, res, url, rest, method, mis
 		// seq 不连续（非完整日志），before/after 分页只在 surface 范围内有效——
 		// 上翻到被 surface 替换的 log-only 历史区域时可能返回空页，属预期；
 		// 客户端应结合 historyMode="current-surface" 提示"部分历史不可上翻"。
-		const surface = eventsOf(session).filter(isTimelineRecord);
+		const surface = windowed ? [] : eventsOf(session).filter(isTimelineRecord);
 		let events;
 		let hasMore = false;
-		if (afterParam !== null) {
+		if (windowed) {
+			events = windowed.events;
+			hasMore = windowed.hasMore;
+		} else if (afterParam !== null) {
 			// 增量补漏：seq > after（SSE 重连后使用）
 			const candidates = surface.filter((event) => event.seq > after);
 			hasMore = candidates.length > limit;

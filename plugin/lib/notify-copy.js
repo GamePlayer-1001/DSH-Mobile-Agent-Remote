@@ -111,11 +111,11 @@ export function reportLines({ kind, title, detail, persona = "colleague", answer
     };
   }
   if (kind === "stalled") {
-    // T-130：只说观察到的事实（很久没有新输出），不猜原因。
+    // T-130：只说观察到的事实，不猜原因；T-374 起分四种（lib/stall-watch.js stallDetail），App 里给两个动作。
     return {
       did: `好像卡住了${who}。`,
       know: d === "" ? "一段时间没有新输出。" : d,
-      next: "打开 App 看看，或者让它停下重来。",
+      next: "打开 App，可以提醒它，或者换一个 agent 只读看一眼。",
     };
   }
   // 未知类型：不编造三段，老实给标签 + 原文

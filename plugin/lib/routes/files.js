@@ -9,12 +9,14 @@ import { closeSync, constants as fsConstants, createReadStream, existsSync, fsta
 import { readdir } from "node:fs/promises";
 import { basename, join, resolve, sep } from "node:path";
 import { fileMimeOf, ifNoneMatch, normalizeServerPath, parseByteRange, requestHeaderText } from "../api-helpers.js";
-import { guardRes, requireGet, sendJson } from "../http-util.js";
+import { SERVED_FILE_HEADERS, guardRes, requireGet, sendJson } from "../http-util.js";
+import { isSecretName } from "../secret-paths.js";
 import { isProtectedFile, isProtectedPath, isStillAt, realPathOf, removeCreatedEntry } from "../protected-paths.js";
 import { NOT_HANDLED } from "./route-groups.js";
 import { DIGEST_HEADER, fileSha256 } from "../file-digest.js";
 import { handleResumableUpload } from "../resumable-upload.js";
 import { dshFileMentions } from "../file-mentions.js";
+import { searchCode, searchParamsOf } from "../code-search.js";
 
 /** Replace a file's content through an already-checked descriptor (legacy upload). */
 function writeFdFully(fd, buf) {
@@ -113,6 +115,7 @@ export async function serveFileDownload({ error, protectedPathError, failureDeta
 			"content-type": fileMimeOf(name),
 			"content-length": String(length),
 			"content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+			...SERVED_FILE_HEADERS,
 			"cache-control": "no-store",
 			"accept-ranges": "bytes",
 			etag,
@@ -255,7 +258,8 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 					} catch {
 						// 读不到 stat 时保留 null，不影响列表本身
 					}
-					return { name: entry.name, size, mtimeMs, mime: fileMimeOf(entry.name) };
+					// T-209: a file named like a secret is listed but shown as protected on the phone, not hidden and not an error
+					return { name: entry.name, size, mtimeMs, mime: fileMimeOf(entry.name), ...(isSecretName(entry.name) ? { protected: true } : {}) };
 				})
 				.sort((a, b) => a.name.localeCompare(b.name, "zh-CN"));
 			sendJson(res, 200, { ok: true, path: base, dirs, files, fileEntries });
@@ -274,7 +278,20 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 		if (!agent) return error(res, 404, "session-not-found");
 		const r = await dshFileMentions(ctx, agent, url.searchParams.get("q") ?? "");
 		if (r.error) return r.error === "path-protected" ? protectedPathError(res) : error(res, r.status, r.error);
-		sendJson(res, 200, { ok: true, items: r.items });
+		sendJson(res, 200, { ok: true, items: r.items, ...(r.skipped ? { skipped: r.skipped } : {}) });
+		return;
+	}
+
+	// T-223: code search in a DSH session's folder (lib/code-search.js); the phone names the session, not a folder.
+	if (rest === "/code-search") {
+		if (requireGet(method, res)) return;
+		const sessionId = url.searchParams.get("sessionId") ?? "";
+		if (!sessionId || sessionId.startsWith("acp:")) return error(res, 400, "bad-request", "missing sessionId");
+		const agent = ctx.get("agents")?.get(sessionId) ?? (await deps.resumeDormantAgent?.(sessionId))?.agent;
+		if (!agent) return error(res, 404, "session-not-found");
+		const r = await searchCode(agent?.session?.header?.cwd, searchParamsOf(url.searchParams));
+		if (r.error) return r.error === "path-protected" ? protectedPathError(res) : error(res, r.status, r.error);
+		sendJson(res, 200, { ok: true, ...r.result });
 		return;
 	}
 

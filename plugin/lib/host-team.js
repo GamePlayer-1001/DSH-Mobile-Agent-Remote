@@ -1,5 +1,6 @@
 /**
- * Agent Team task board from the phone (plan appendix D #6). Read-only.
+ * Agent Team task board from the phone (plan appendix D #6). The board is read-only; Team mode can be switched
+ * per conversation (T-330).
  *
  * What the host exposes (checked 2026-11-25 on 0.2.2-rc.5 and 0.2.3-alpha.2): `@deepseek-ai/dsh-agent-team`
  * registers `ctx.agentTeams` (TeamService, mounted by dsh-base). Every method takes the exact LIVE calling Agent:
@@ -13,12 +14,23 @@
  * There is no read for a dormant tree (the board lives in the lead's session log, read through a projection that
  * needs the live session), so a session that is not active answers `tasks: null`, like /api/todos.
  *
- * Route (under /api):
+ * Team mode (T-330): `agentTeams/setEnabled(agentId, enabled)`, a @Remote method of the same service, so it is
+ * called through the gateway. Only the tree's live root may change it (the host refuses a teammate). Turning it
+ * off keeps the teammates and the board, but the service then refuses `listTasks` (TEAM_DISABLED): the board is read
+ * from the root session's `agentTeam` projection instead, the view the desktop shows. The published 0.2.2-rc.5 and 0.2.3-alpha.4 have it as 0.3.0-rc.1 does;
+ * a host without it answers 503 and `canSet` is false, so the phone shows no switch.
+ *
+ * Routes (under /api):
  *   GET /team/tasks?sessionId=<any member of the tree>
- *     → { ok, sessionId, enabled: boolean|null, tasks: [task] | null }
+ *     → { ok, sessionId, enabled: boolean|null, canSet: boolean, tasks: [task] | null }
+ *       (`canSet`: this is a live root session and the host has setEnabled)
+ *   POST /team/enabled { sessionId, enabled }
+ *     → { ok, sessionId, enabled }
+ *     409 session-not-active (not live) / team-lead-required (a teammate's session); 503 team-switch-unavailable.
  *   503 team-unavailable when the host has no Team service.
  */
 import { sendError, sendJson } from "./http-util.js";
+import { isEndpointUnavailable, rpcError } from "./rpc-adapter.js";
 
 /** Feature name in /bootstrap `features` (the app's PluginFeature.agentTeam). */
 
@@ -46,14 +58,54 @@ export function teamTaskView(t) {
 }
 
 /**
- * @param {{ service: () => any, agents: () => any, logger?: any }} deps
- *   `service()` is the host's ctx.agentTeams or undefined; `agents()` the host's agent registry (live agents).
+ * @param {{ service: () => any, agents: () => any, apiRpc?: Function, readJson?: Function, projections?: () => any,
+ *   subagents?: () => any, logger?: any }} deps
+ *   `service()` is the host's ctx.agentTeams or undefined; `agents()` the host's agent registry (live agents);
+ *   `apiRpc` the plugin's gateway door (lib/rpc-adapter.js); `projections()` / `subagents()` are read for the board
+ *   of a tree whose Team mode is off.
  */
-export function createTeamRoutes({ service, agents, logger }) {
+export function createTeamRoutes({ service, agents, apiRpc, readJson, projections, subagents, logger }) {
 	const get = (fn) => {
 		try { return fn(); } catch { return undefined; }
 	};
+	// A teammate is a subagent: its conversation reads the board but the mode belongs to the root.
+	const isRoot = (agent) => agent?.session?.header?.origin !== "subagent";
+	const unavailable = (res) => sendError(res, 503, "team-switch-unavailable", "this computer's DSH cannot switch agent teams from the phone");
+
+	/** The saved board of a tree with Team mode off: its root's projection, or null when that cannot be read. */
+	function savedTasks(agent) {
+		const root = get(() => subagents().rootOf(agent)) ?? (isRoot(agent) ? agent : undefined);
+		const view = get(() => projections().snapshot(root.session, ["agentTeam"]).values.agentTeam);
+		return Array.isArray(view?.tasks) ? view.tasks : null;
+	}
+	const views = (list) => (Array.isArray(list) ? list : []).slice(0, MAX_TASKS).map(teamTaskView).filter(Boolean);
+
+	async function setEnabled(req, res) {
+		const body = await readJson(req, res);
+		if (body === undefined) return;
+		const sessionId = typeof body?.sessionId === "string" ? body.sessionId : "";
+		const enabled = body?.enabled;
+		if (!sessionId) return sendError(res, 400, "bad-request", "missing sessionId");
+		if (typeof enabled !== "boolean") return sendError(res, 400, "bad-request", "enabled must be true or false");
+		if (typeof get(service)?.setEnabled !== "function") return unavailable(res);
+		const agent = get(() => agents()?.get?.(sessionId));
+		if (!agent) return sendError(res, 409, "session-not-active", "the conversation is not running on the computer");
+		if (!isRoot(agent)) return sendError(res, 409, "team-lead-required", "change team mode from the main conversation");
+		try {
+			await apiRpc("agentTeams.setEnabled", { sessionId, enabled });
+			sendJson(res, 200, { ok: true, sessionId, enabled });
+		} catch (err) {
+			if (isEndpointUnavailable(err)) return unavailable(res);
+			sendError(res, ...rpcError(err, "team-switch-failed"));
+		}
+	}
+
 	return async function handleTeam(req, res, rest, method, url) {
+		if (rest === "/team/enabled") {
+			if (method !== "POST") { sendError(res, 405, "method-not-allowed"); return true; }
+			await setEnabled(req, res);
+			return true;
+		}
 		if (rest !== "/team/tasks") return false;
 		if (method !== "GET" && method !== "HEAD") { sendError(res, 405, "method-not-allowed"); return true; }
 		const svc = get(service);
@@ -65,7 +117,7 @@ export function createTeamRoutes({ service, agents, logger }) {
 		if (!sessionId) { sendError(res, 400, "bad-request", "missing sessionId"); return true; }
 		const agent = get(() => agents()?.get?.(sessionId));
 		if (!agent) {
-			sendJson(res, 200, { ok: true, sessionId, enabled: null, tasks: null });
+			sendJson(res, 200, { ok: true, sessionId, enabled: null, canSet: false, tasks: null });
 			return true;
 		}
 		let enabled = null;
@@ -74,14 +126,14 @@ export function createTeamRoutes({ service, agents, logger }) {
 		} catch (err) {
 			logger?.debug?.(`mobile-remote: team isEnabled ${sessionId}: ${err?.message ?? err}`);
 		}
+		const canSet = typeof svc.setEnabled === "function" && isRoot(agent);
 		try {
-			const list = await svc.listTasks(agent);
-			const tasks = (Array.isArray(list) ? list : []).slice(0, MAX_TASKS).map(teamTaskView).filter(Boolean);
-			sendJson(res, 200, { ok: true, sessionId, enabled, tasks });
+			sendJson(res, 200, { ok: true, sessionId, enabled, canSet, tasks: views(await svc.listTasks(agent)) });
 		} catch (err) {
 			// The tree's root can be offline mid-restore; the board is then not readable, which is not an error.
 			logger?.debug?.(`mobile-remote: team listTasks ${sessionId}: ${err?.message ?? err}`);
-			sendJson(res, 200, { ok: true, sessionId, enabled, tasks: null });
+			const saved = err?.code === "TEAM_DISABLED" ? savedTasks(agent) : null;
+			sendJson(res, 200, { ok: true, sessionId, enabled, canSet, tasks: saved && views(saved) });
 		}
 		return true;
 	};

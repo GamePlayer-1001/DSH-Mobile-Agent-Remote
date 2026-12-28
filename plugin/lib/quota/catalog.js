@@ -1,7 +1,7 @@
 /**
  * Where each agent's quota or balance can be read officially (T-134). Data only; the evidence, with URLs, is in
  * docs/research/quota-sources-2026-12-03.md. Keys: "dsh" (the DSH host itself) and every id in the bundled ACP
- * registry snapshot (test/quota-adapters.test.mjs keeps them in step).
+ * registry snapshot (test/quota-catalog.test.mjs keeps them in step).
  *
  * verdict
  *   official            an official source is read today (`sources[].wired`, or `reader`: read by lib/quota/service.js
@@ -40,6 +40,8 @@ const D = {
 	devinConsumption: "https://docs.devin.ai/api-reference/v3/consumption/consumption-daily",
 	auggie: "https://docs.augmentcode.com/cli/reference",
 	cortex: "https://docs.snowflake.com/sql-reference/account-usage/cortex_code_cli_usage_history",
+	mmxCli: "https://github.com/MiniMax-AI/cli",
+	grokCli: "https://x.ai/cli/install.sh", // the CLI's installer; its user guide is installed with it (~/.grok/docs)
 	qwenAuth: "https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/auth.md",
 };
 
@@ -66,15 +68,19 @@ export const QUOTA_ROUTES = Object.freeze({
 	"claude-acp": program("claude", D.claudeUsageReport, D.claudeStatusline, D.claudeSdk), // `claude -p /usage` usage_report; Pro/Max
 	"codex-acp": program("codex", D.codexAppServer), // `codex app-server` account/rateLimits/read
 
+	"antigravity-acp": program("antigravity", D.antigravityUsage, D.antigravity), // T-377: `agy usage --json`, agy 1.5.22+
+	// 2026-12-25: `grok usage --json` (CLI 1.0.106+; the guide ships with the CLI, user-guide/17-sessions.md). It answers only
+	// where Grok runs through its background service; a successful answer's shape is not verified (lib/quota/grok.js).
+	"grok-build": program("grok", D.grokCli),
+
 	// Official route exists, nothing built yet.
 	opencode: notWired(D.opencodeGo), // GET /inference/go/v1/usage with a Go key the user gives DSH
 	"opencode-v2": notWired(D.opencodeGo),
 	"github-copilot-cli": notWired(D.copilotBilling), // usage (not remaining) with a user-made fine-grained token
 	kimi: notWired(D.moonshotBalance), // Moonshot API-key balance; Kimi Code plan has /usage only
-	"minimax-code": notWired(D.minimax), // /v1/token_plan/remains, fields undocumented
+	"minimax-code": program("minimax", D.minimax, D.mmxCli), // T-230: the user's `mmx quota show --output json`
 	"mistral-vibe": notWired(D.mistralBudget), // /v1/billing/budget (beta): vibe_budget usage_percentage, reset_at
-	"grok-build": notWired(D.xaiBilling), // management key, prepaid API balance, not the plan
-	qoder: notWired(D.qoderUsage), // SDK getUsageInfo()
+	qoder: notWired(D.qoderUsage), // SDK getUsageInfo(); T-230: its wire to `qodercli --sdk` is internal to the SDK, not wired
 
 	// The user's own provider key: quota is the provider's (OpenRouter /api/v1/key, provider headers, balances).
 	cline: byo(D.openrouterKey),
@@ -103,7 +109,6 @@ export const QUOTA_ROUTES = Object.freeze({
 	kiro: none(D.kiroUsage), // /usage command only
 	devin: none(D.devinConsumption), // enterprise consumption only
 	auggie: none(D.auggie), // per-run --show-credits
-	"antigravity-acp": none(D.antigravityUsage, D.antigravity), // re-checked 12-04: `/usage` and `/credits` are interactive panels; no JSON, no API
 	"cortex-code": none(D.cortex), // SQL consumption view, up to 1 h late
 	"codebuddy-code": none(),
 	poolside: none(),
@@ -115,6 +120,12 @@ export const QUOTA_ROUTES = Object.freeze({
 	"muse-code": none(),
 	"agoragentic-acp": none(),
 	"corust-agent": none(),
+	// 2026-12-11: ACP agents outside the registry (lib/acp/registry.js EXTRA_AGENTS): the user's own provider keys.
+	"hermes-agent": byo(),
+	openhands: byo(),
+	ante: byo(),
+	octomind: byo(),
+	"gitlab-duo": none(), // 2026-12-11: new in the ACP registry; no official quota source checked yet, so "unavailable"
 });
 
 const UNKNOWN = none();

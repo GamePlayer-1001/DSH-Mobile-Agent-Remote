@@ -30,6 +30,7 @@
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { isDeviceOrProcPath, isProtectedPath } from "./protected-paths.js";
+import { approvalExtras } from "./approval-diff.js"; // T-229 (cycle: both only call each other at run time)
 import { PATCH_TOOLS, SHELL_SEP_RE, SHELL_TOOLS, WRITE_TOOLS, filesOfToolCall, isQuietCommand } from "./turn-result.js";
 
 /** Display order: the most serious first. */
@@ -168,6 +169,33 @@ function isSecretPath(p, abs, protectedCheck) {
 	return protectedCheck(abs);
 }
 
+/** T-229: a path named like a key or secret (the "secrets" class by name only; lib/approval-diff.js never previews it). */
+export function isSecretPathName(p) {
+	return typeof p === "string" && SECRET_RE.test(p) && !NOT_SECRET_RE.test(p);
+}
+
+/** A sed or perl substitution (`s/a/b/g`), which has slashes but is no path. */
+const SUBST_RE = /^s([^\w\s\\]).*\1.*\1[a-z]*$/;
+const FILE_WORD_RE = /^[\w@+-][\w.@+-]*\.[A-Za-z0-9]{1,8}$/;
+
+/**
+ * T-229: the paths a shell command names, `[{ path, write? }]`, at most `max`, first seen first. Read from the
+ * spelling like the risk (classifySegment): a word that looks like a path or a file name (`a.txt`), `write` when the
+ * command writes or deletes it (WRITE_CMD, a redirection). A guess: a script, a variable or a glob is not resolved.
+ */
+export function commandPaths(command, { max = 8 } = {}) {
+	if (typeof command !== "string" || command.trim() === "") return [];
+	const quiet = isQuietCommand(command);
+	const seen = new Map();
+	const ok = (w) => typeof w === "string" && !/[\s$`*?]/.test(w) && !SUBST_RE.test(w) && w !== "/dev/null" && !/^\/dev\/(?:std|fd\/)/.test(w) && (looksLikePath(w) || FILE_WORD_RE.test(w));
+	for (const seg of segments(command)) {
+		const { named, written } = classifySegment(seg, new Set());
+		for (const w of named) if (ok(w) && !seen.has(w)) seen.set(w, false);
+		if (!quiet) for (const w of written) if (ok(w)) seen.set(w, true);
+	}
+	return [...seen].slice(0, max).map(([path, write]) => ({ path: path.length > 300 ? `${path.slice(0, 299)}\u2026` : path, ...(write ? { write: true } : {}) }));
+}
+
 /**
  * The risk of one tool call, or null. `toolName`: the tool (DSH name or ACP kind); `args`: its arguments (object or
  * JSON string); `reason`: the agent's own words (ACP title), read as a command when there are no arguments;
@@ -287,8 +315,9 @@ export const askDetail = (toolName) => `审批请求：${typeof toolName === "st
  * keeps the classification of the last MAX_CALLS calls and, D76, a one-line preview of what each runs or changes
  * (approvalPreview, not the whole arguments); `frame` builds the `approval/requested` frame with both.
  */
-export function createApprovalRisk({ maxCalls = 256, classify = classifyApproval } = {}) {
+export function createApprovalRisk({ maxCalls = 256, classify = classifyApproval, extras = approvalExtras, maxExtras = 64 } = {}) {
 	const calls = new Map(); // callId -> risk | null
+	const recent = new Map(); // T-229: callId -> { name, args, cwd } of the last maxExtras calls, for the diff and paths
 	const previews = new Map(); // callId -> what it runs or changes (D76), same bound
 	const noteCall = ({ callId, name, args, cwd }) => {
 		if (typeof callId !== "string" || callId === "") return;
@@ -310,6 +339,9 @@ export function createApprovalRisk({ maxCalls = 256, classify = classifyApproval
 		calls.delete(callId);
 		calls.set(callId, risk);
 		if (calls.size > maxCalls) calls.delete(calls.keys().next().value);
+		recent.delete(callId);
+		recent.set(callId, { name, args, cwd });
+		if (recent.size > maxExtras) recent.delete(recent.keys().next().value);
 	};
 	const riskOf = (req) => {
 		const id = typeof req?.callId === "string" ? req.callId : "";
@@ -323,7 +355,16 @@ export function createApprovalRisk({ maxCalls = 256, classify = classifyApproval
 	const frame = (rpcId, sessionId, approvalId, req) => {
 		const risk = riskOf(req);
 		const preview = typeof req?.callId === "string" ? previews.get(req.callId) : undefined;
-		return { type: "approval/requested", rpcId, sessionId, approvalId, toolName: req?.toolName, callId: req?.callId, reason: req?.reason, ...(risk ? { risk } : {}), ...(preview ? { preview } : {}) };
+		// T-229: the diff and the paths are worked out only now, for a call that is really asked about (a write may read
+		// its file to diff against); the file is unchanged until the approval is answered.
+		const call = typeof req?.callId === "string" ? recent.get(req.callId) : undefined;
+		let more = {};
+		try {
+			more = call ? extras({ toolName: call.name, args: call.args, cwd: call.cwd }) ?? {} : {};
+		} catch {
+			more = {};
+		}
+		return { type: "approval/requested", rpcId, sessionId, approvalId, toolName: req?.toolName, callId: req?.callId, reason: req?.reason, ...(risk ? { risk } : {}), ...(preview ? { preview } : {}), ...(more.diff ? { diff: more.diff } : {}), ...(more.paths ? { paths: more.paths } : {}) };
 	};
 	return { noteCall, riskOf, frame };
 }

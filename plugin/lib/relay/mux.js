@@ -382,6 +382,7 @@ export class MuxSession {
 		const head = parseHead(payload);
 		if (typeof head.m !== "string" || typeof head.p !== "string") throw new MuxError("bad request head");
 		const s = new StreamState(id, this);
+		s.requestPath = head.p;
 		this.streams.set(id, s);
 		const stream = {
 			id,

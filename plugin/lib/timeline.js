@@ -3,6 +3,8 @@
  * 从 lib/index.js 原样拆出（行为不变）。
  */
 import { clampText } from "./api-helpers.js";
+import { receiptView } from "./host-timeline.js";
+import { streamTiming } from "./usage-history.js";
 
 export const EVENT_TIMELINE_CAPABILITIES = {
 	version: 1,
@@ -149,6 +151,16 @@ export const isVisibleConversationMessage = (event) => {
 	return kind === undefined || kind === null || kind === "user";
 };
 
+/** T-212: a conversation reference block (lib/conversation-mentions.js) goes to the agent, not into the person's bubble. */
+const CONVERSATION_REFERENCE = /\n*<dsh-conversation-reference\b[^>]*>[\s\S]*?<\/dsh-conversation-reference>/g;
+const BRIEF_START = "\n\n[dsh-brief] Task brief, put together by DSH Mobile"; // T-395: lib/acp/briefs.js renderBrief
+export const stripConversationReferences = (text) => {
+	if (typeof text !== "string") return text;
+	const t = text.includes("<dsh-conversation-reference") ? text.replace(CONVERSATION_REFERENCE, "").trimEnd() : text;
+	const at = t.indexOf(BRIEF_START); // T-395: a handed-over task's brief goes to the agent, not into the bubble
+	return at < 0 ? t : t.slice(0, at).trimEnd();
+};
+
 /** 从 ContentBlock[] 提取纯文本（默认过滤 tool-call；user 消息的 image 保留占位）。 */
 export function blocksToText(blocks, { includeToolCalls = false, imagePlaceholder = true } = {}) {
 	let out = "";
@@ -176,6 +188,31 @@ function reasoningText(blocks) {
 	return out;
 }
 
+/**
+ * 2026-12-24 (owner's bug report 20261224-42e96cbe): DSH's `session/attachment` takes the image's whole reference
+ * ({ attachmentId, mediaType, bytes, width, height, name? }), and its gateway refuses a request without one
+ * (`wire field "request" failed boundary validation`), so the phone saw "DSH error" on every image. The phone asks by
+ * id only; the references seen while summarizing events are kept here (newest MAX_ATTACHMENT_REFS) for the route.
+ */
+export const MAX_ATTACHMENT_REFS = 2000;
+const attachmentRefs = new Map();
+const REF_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+function rememberAttachmentRef(id, a) {
+	const ok = (n) => Number.isFinite(n) && n >= 0;
+	if (!REF_MEDIA_TYPES.has(a.mediaType) || !ok(a.bytes) || !ok(a.width) || !ok(a.height)) return;
+	const d = a.originalDimensions;
+	const ref = {
+		attachmentId: id, mediaType: a.mediaType, bytes: a.bytes, width: a.width, height: a.height,
+		...(typeof a.name === "string" && a.name !== "" ? { name: a.name } : {}),
+		...(d && ok(d.width) && ok(d.height) ? { originalDimensions: { width: d.width, height: d.height } } : {}),
+	};
+	attachmentRefs.delete(id);
+	attachmentRefs.set(id, ref);
+	if (attachmentRefs.size > MAX_ATTACHMENT_REFS) attachmentRefs.delete(attachmentRefs.keys().next().value);
+}
+/** The whole reference of an image a summary named, or null (never seen since this plugin started). */
+export const attachmentRefOf = (attachmentId) => attachmentRefs.get(String(attachmentId)) ?? null;
+
 /** image attachment 引用 → 移动端图片元数据（仅引用不含字节；渲染时 App 按 attachmentId 走 /attachment 端点拉取）。 */
 function imageMetaOf(ref) {
 	if (!ref || typeof ref !== "object") return null;
@@ -184,6 +221,7 @@ function imageMetaOf(ref) {
 	const attachment = ref.attachment && typeof ref.attachment === "object" ? ref.attachment : ref;
 	const id = attachment.attachmentId ?? attachment.id;
 	if (id === undefined || id === null || String(id) === "") return null;
+	rememberAttachmentRef(String(id), attachment);
 	const mediaType = typeof attachment.mediaType === "string"
 		? attachment.mediaType
 		: typeof attachment.mimeType === "string"
@@ -240,12 +278,17 @@ function imagesOfNested(blocks) {
 /** 文件结果引用 → 移动端可下载元数据（不携带文件字节）。 */
 function fileMetaOf(ref) {
 	if (!ref || typeof ref !== "object") return null;
-	const mediaType = typeof ref.mediaType === "string" ? ref.mediaType : typeof ref.mimeType === "string" ? ref.mimeType : "";
+	const mediaType = typeof ref.mediaType === "string" ? ref.mediaType : typeof ref.mimeType === "string" ? ref.mimeType
+		: typeof ref.media_type === "string" ? ref.media_type : "";
 	if (mediaType.startsWith("image/")) return null;
 	const attachmentId = ref.attachmentId ?? ref.id;
 	const path = ref.path ?? ref.filePath;
 	if (attachmentId === undefined && path === undefined) return null;
 	const name = typeof ref.name === "string" && ref.name !== "" ? ref.name : typeof path === "string" && path !== "" ? path.split(/[\\/]/).pop() : undefined;
+	// T-291 (2026-12-10, phone report): a read_image result carried a bare `{ id }` next to its image. It became a
+	// nameless "Attachment" row, and tapping it failed with the kernel's "Image is not referenced by this session".
+	// A reference with no path, name or type says nothing a person could use: it is not a file the agent handed over.
+	if ((typeof path !== "string" || path === "") && !name && !mediaType) return null;
 	return {
 		...(attachmentId !== undefined && attachmentId !== null && String(attachmentId) !== "" ? { attachmentId: String(attachmentId) } : {}),
 		...(typeof path === "string" && path !== "" ? { path } : {}),
@@ -282,6 +325,13 @@ function filesOfNested(blocks, explicit = false) {
 	return out;
 }
 
+/** T-291: a file row whose id is one of the message's images is that image again (the grid already shows it). */
+function withoutImageRows(files, images) {
+	if (!files.length || !images.length) return files;
+	const ids = new Set(images.map((image) => image.attachmentId));
+	return files.filter((file) => file.attachmentId === undefined || !ids.has(file.attachmentId));
+}
+
 /**
  * v3.0.0(热修 02)：按字节魔数嗅探图片真实类型（仅解码 base64 前 40 字符，开销可忽略）。
  * 返回真实 mediaType；无法识别返回 null（交给内核原样校验）。
@@ -305,7 +355,20 @@ export function sniffImageType(data) {
 }
 
 /** Most files one `present` call hands over that reach the phone (the tool's own ceiling is 8 by default). */
+/** T-401: the model that wrote a reply, for the phone's swipe-revealed line; an imported conversation's placeholder is not one. */
+const replyModel = (source) => {
+	const m = source?.model;
+	return typeof m === "string" && m !== "" && m !== "dsh-mobile-import" ? { model: m.slice(0, 120) } : {};
+};
+
 export const MAX_PRESENTED_FILES = 20;
+/**
+ * A person's (or an injected) message in a live frame: 20,000 characters, like a reply. It was 2,000 until
+ * 2026-12-23, which cut a pasted report mid-sentence on the phone while the history page (compact) sent it whole.
+ */
+export const MAX_USER_TEXT_CHARS = 20000;
+/** The words of a user message as the phone shows them: its text blocks, without pictures' placeholders or @-conversation blocks. */
+const userMessageText = (message) => stripConversationReferences(blocksToText(message?.content, { imagePlaceholder: false }));
 
 /** The `present` tool's file list: well-formed paths only, each with its short description. */
 function presentedFiles(list) {
@@ -325,6 +388,18 @@ function presentedFiles(list) {
  * 把 SessionEvent 转成移动端摘要（docs/CONSOLIDATED-DOCUMENTATION.en.md Part 03 §3.6）。
  * 返回 { seq, type, data?, detail? }；未识别类型保留 type/seq，详情按需读取。
  */
+/**
+ * T-202: when this reply's first token came and how long its output ran, from the host's timed stream (the same
+ * `time0` + `dt` records the token history reads, lib/usage-history.js). `firstTokenAt` is ms since epoch, `outputMs`
+ * first token to last. The phone shows tokens per second (usage.outputTokens / outputMs) and time to first token
+ * (firstTokenAt - the turn's start) under the turn. Absent when the host recorded no times; older apps ignore it.
+ */
+function replyTiming(stream) {
+	const t = streamTiming(stream);
+	if (!t || !(t.first > 0) || !(t.last >= t.first)) return {};
+	return { timing: { firstTokenAt: Math.round(t.first), outputMs: Math.round(t.last - t.first) } };
+}
+
 function summarizeEventCore(event, { compactTools = false } = {}) {
 	const { seq, type, data } = event;
 	// review：内核实参可能缺 data（防御，避免 TypeError 打崩事件发射器）
@@ -341,7 +416,7 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 					messageId: message.id,
 					// v3.0.0(热修 07)：user 摘要文本不再掺「[图片]」占位——图片由 images[] 图卡渲染，
 					// 客户端不再需要剥离占位（剥离会误删用户手打的 [图片]，见 Codex review）。
-					text: compactTools ? blocksToText(message.content, { imagePlaceholder: false }) : clampText(blocksToText(message.content, { imagePlaceholder: false }), 2000),
+					text: compactTools ? userMessageText(message) : clampText(userMessageText(message), MAX_USER_TEXT_CHARS),
 					// v3.1.4（issue #12）：来源标记——内核 `createUserMessage({ source })` 区分
 					// 真人发言（kind: "user"）与系统注入（plugin / agent-instructions / tool / …）。
 					// App 据此把注入渲染成**可折叠块**，而不是当普通气泡铺满屏幕；
@@ -364,7 +439,7 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 			const images = imagesOfNested(message.content);
 			// T-154: files the assistant hands over (name, path, type, size; never bytes). The phone reads them through
 			// /files or /attachment, which refuse protected paths (D55); this reverses the old "issue #1" drop.
-			const files = filesOfNested(message.content);
+			const files = withoutImageRows(filesOfNested(message.content), images);
 			// 思维链正文：下发给移动端做可折叠「思维链」块（空则不发送该字段）
 			const reasoning = reasoningText(message.content);
 			return {
@@ -375,12 +450,16 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 					step: data.step,
 					// messageId 供消息反馈（👍/👎，对齐 PC 端 messageFeedback 服务）
 					messageId: message.id,
+					// T-232 (2026-12-07): kept at 20,000. Every history page, the phone's chat cache and exports carry this
+					// text; the full reply stays on the computer, and the app shows a note instead of the cut marker.
 					text: clampText(blocksToText(message.content), 20000),
 					reasoningChars: reasoningChars(message.content),
 					...(reasoning === "" ? {} : { reasoning: clampText(reasoning, 20000) }),
 					...(images.length ? { images } : {}),
 					...(files.length ? { files: files.slice(0, MAX_PRESENTED_FILES) } : {}),
 					...(data.usage === void 0 ? {} : { usage: data.usage }),
+					...replyModel(message.source),
+					...replyTiming(data.stream),
 				},
 			};
 		}
@@ -423,7 +502,7 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 				? data.images.map(imageMetaOf).filter(Boolean).slice(0, 20)
 				: [];
 			// T-154: files a tool produces go out again as metadata (see assistant/message above).
-			const files = filesOfNested([{ files: data.files ?? [] }, blocks]);
+			const allFiles = filesOfNested([{ files: data.files ?? [] }, blocks]);
 			for (const b of blocks) {
 				if (!b || typeof b !== "object") continue;
 				const inner = Array.isArray(b.content) ? b.content : [b];
@@ -439,6 +518,7 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 			// 学到的真名，于是已结束的工具卡标题变成裸 `call_00_...`（进行中的那张正常）。
 			// 名字未知就不下发该字段，由消费端自行兜底显示「工具」。
 			const resultName = directName || errName;
+			const files = withoutImageRows(allFiles, images);
 			return {
 				seq,
 				type,
@@ -476,6 +556,11 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
 			const files = presentedFiles(data?.files);
 			return files.length ? { seq, type, data: { turn: data.turn, callId: data.callId, files } } : { seq, type };
 		}
+		// T-332: what one update of the Timeline plan changed, for the receipt card; the plan itself is not sent here.
+		case "plugin:timeline/tree": {
+			const receipt = receiptView(data?.receipt);
+			return receipt ? { seq, type, data: { receipt } } : { seq, type };
+		}
 		case "turn/start":
 			return { seq, type, data: { turn: data.turn } };
 		case "turn/end":
@@ -491,6 +576,8 @@ function summarizeEventCore(event, { compactTools = false } = {}) {
  * 从而只在有增量时才显示加载按钮（issue #1 需求变更）。
  */
 function detailTextCharsHint(event) {
+	// 2026-12-23: a user message says its whole length too, so the phone can offer "Show all" on one that was cut.
+	if (event?.type === "user/message") return Array.isArray(event.data?.content) ? { textChars: userMessageText(event.data).length } : {};
 	if (event?.type !== "assistant/message") return {};
 	const content = event?.data?.message?.content;
 	if (!Array.isArray(content)) return {};
@@ -513,6 +600,8 @@ export function detailEventFor(event) {
 		const content = event.data.message?.content;
 		if (Array.isArray(content)) detailEvent.data = { ...event.data, text: blocksToText(content) };
 	}
+	// 2026-12-23: the whole text of a user message, the same words as its summary, never cut.
+	if (event?.type === "user/message" && Array.isArray(event.data?.content)) detailEvent.data = { ...event.data, text: userMessageText(event.data) };
 	return detailEvent;
 }
 

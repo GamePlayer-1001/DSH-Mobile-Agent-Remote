@@ -14,8 +14,12 @@
 import { readFileSync, writeFileSync, renameSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseHm } from "./notify-copy.js";
+import { normalizeQuietAgents } from "./approval-quiet.js";
 
 const MODES = ["work", "life"];
+/** T-314: the choices for "ring again after" (minutes; 0 = off). */
+export const RING_MINUTES = [0, 1, 2, 3, 5, 10, 15, 30];
+export const DEFAULT_RING_MINUTES = 5;
 /** Persona card ids (T-31): same rule as lib/persona-cards.js validatePersonaCard. */
 const PERSONA_CARD_ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const PERSONAS = ["colleague", "character"];
@@ -76,6 +80,13 @@ export function createAssistantPrefs({ dir, defaults }) {
       // 只有两个端点都合法才采用，否则整体回落到配置值——半个窗口比没有更糟。
       const quiet = raw.quietHours;
       if (quiet && validWindow(quiet.start, quiet.end)) e.quietHours = { start: quiet.start, end: quiet.end };
+      // T-277: agents the phone has "ask only about the risky ones" on for (their routine approvals make no push from here).
+      const qa = normalizeQuietAgents(raw.quietApprovalAgents);
+      if (qa.length > 0) e.quietApprovalAgents = qa;
+      if (typeof raw.cardNote === "boolean") e.cardNote = raw.cardNote; // T-342: the card-format note's switch
+      if (RING_MINUTES.includes(raw.ringAgainMinutes)) e.ringAgainMinutes = raw.ringAgainMinutes; // T-314
+      if (typeof raw.phoneNotify === "boolean") e.phoneNotify = raw.phoneNotify; // T-315
+      if (typeof raw.resumeAfterLimit === "boolean") e.resumeAfterLimit = raw.resumeAfterLimit; // T-374
       if (typeof raw.breakReminder === "boolean" && !(legacy && raw.breakReminder === true)) e.breakReminder = raw.breakReminder;
       // T-31: the persona card the user picked (an id). Absent = no card.
       if (
@@ -100,7 +111,17 @@ export function createAssistantPrefs({ dir, defaults }) {
       quietHours: { ...(e.quietHours ?? fallback.quietHours ?? { start: "23:30", end: "08:30" }) },
       // T-15: the user's own off switch for the break reminder (on unless they turned it off).
       breakReminder: e.breakReminder ?? true,
+      // T-342 (D119): the card-format note in sessions started from the phone (lib/card-note.js); on by default.
+      cardNote: e.cardNote ?? fallback.cardNote ?? true,
+      // T-314: an approval or question still waiting after this many minutes rings once more (0 = off).
+      ringAgainMinutes: e.ringAgainMinutes ?? DEFAULT_RING_MINUTES,
+      // T-315: pushes from scripts and agents through this computer's local address (lib/notify-phone.js).
+      phoneNotify: e.phoneNotify ?? true,
+      // T-374 (D130): a turn stopped by a used-up usage limit is continued once after the reset (lib/stall-watch.js).
+      // Off unless the user turns it on: it spends their quota.
+      resumeAfterLimit: e.resumeAfterLimit ?? false,
       ...(e.personaCard ? { personaCard: e.personaCard } : {}),
+      ...(e.quietApprovalAgents ? { quietApprovalAgents: [...e.quietApprovalAgents] } : {}),
     };
   }
 
@@ -167,6 +188,28 @@ export function createAssistantPrefs({ dir, defaults }) {
         if (typeof patch.breakReminder !== "boolean") throw new Error("breakReminder 必须是 true / false");
         next.breakReminder = patch.breakReminder;
       }
+      if (patch?.cardNote !== undefined) {
+        if (typeof patch.cardNote !== "boolean") throw new Error("cardNote 必须是 true / false / cardNote must be true or false");
+        next.cardNote = patch.cardNote;
+      }
+      if (patch?.ringAgainMinutes !== undefined) {
+        if (!RING_MINUTES.includes(patch.ringAgainMinutes)) throw new Error(`ringAgainMinutes must be one of ${RING_MINUTES.join(", ")}`);
+        next.ringAgainMinutes = patch.ringAgainMinutes;
+      }
+      if (patch?.phoneNotify !== undefined) {
+        if (typeof patch.phoneNotify !== "boolean") throw new Error("phoneNotify must be true or false");
+        next.phoneNotify = patch.phoneNotify;
+      }
+      if (patch?.resumeAfterLimit !== undefined) {
+        if (typeof patch.resumeAfterLimit !== "boolean") throw new Error("resumeAfterLimit must be true or false");
+        next.resumeAfterLimit = patch.resumeAfterLimit;
+      }
+      if (patch?.quietApprovalAgents !== undefined) {
+        if (!Array.isArray(patch.quietApprovalAgents)) throw new Error("quietApprovalAgents 必须是数组 / quietApprovalAgents must be an array");
+        const list = normalizeQuietAgents(patch.quietApprovalAgents);
+        if (list.length > 0) next.quietApprovalAgents = list;
+        else delete next.quietApprovalAgents;
+      }
       const explicitChanged = JSON.stringify(next) !== JSON.stringify(readExplicit());
       if (explicitChanged) save(next);
       const after = effective();
@@ -178,13 +221,14 @@ export function createAssistantPrefs({ dir, defaults }) {
 // personaBrief was removed with T-31 (D8): the active persona card's own text is the only
 // persona text the model sees (lib/persona-cards.js, personaPromptText).
 
-/** 模式 → 一段给模型看的说明。生活模式明确要求不提工作内容。 */
+/**
+ * 模式 → 给模型看的说明（只在记忆打开时加，见 lib/assistant-context.js）。模式只决定读哪些记忆：
+ * 工作模式什么都不用说（记忆块自己会说明）；生活模式只说一句工作记忆这一轮看不到。
+ *
+ * 2026-12-13：旧的生活模式说明（「不主动提项目、客户、报错」）让被子代理唤醒的会话连自己子代理的结果
+ * 都不汇报，只回一句「我在这儿」。现在只管记忆范围，不再限制对话本身。
+ */
 export function modeBrief(mode) {
-  if (mode === "life") {
-    return [
-      "当前是生活模式：不主动提项目、客户、报错、未发布的功能。",
-      "记忆里工作范围的内容这一轮看不到，也不要凭印象补出来。",
-    ].join("\n");
-  }
-  return "当前是工作模式：可以使用项目与长期记忆，回答以可执行、可核对为准。";
+  if (mode === "life") return "当前是生活模式：工作范围的记忆这一轮看不到，不要凭印象补出来。";
+  return "";
 }

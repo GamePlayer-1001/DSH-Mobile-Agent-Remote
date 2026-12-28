@@ -2,7 +2,7 @@
  * T-133 (D65): a plan an agent wants approved, read from its ACP messages so the phone can show it as a document.
  *
  * Shapes measured on 2026-12-04 with the logged-in agents (redacted samples: test/fixtures/acp-plan/):
- * - Codex (codex-acp 2.12.1, `collaboration_mode` = `plan`) asks with `session/request_permission`: `toolCall.kind`
+ * - Codex (codex-acp 2.12.1, the same on 2.16.0; `collaboration_mode` = `plan`) asks with `session/request_permission`: `toolCall.kind`
  *   is `switch_mode`, `toolCall.toolCallId` starts with `plan-review:`, the Markdown is `toolCall.rawInput.plan`, and
  *   the options are `implement_plan` (allow_once) and `revise_plan` (reject_once). Implementing leaves the
  *   permission mode as it was (only `collaboration_mode` goes back to `default`), so later edits still ask.

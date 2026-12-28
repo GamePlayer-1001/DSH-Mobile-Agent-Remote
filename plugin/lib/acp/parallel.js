@@ -7,12 +7,19 @@ import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { FILTER_CONFIG_RE, filterOverrides, GIT_SAFE_ARGS, gitEnv, resolveGit } from "../git-safe.js";
 import { readBody, sendJson } from "../http-util.js";
 import { isProtectedFile, isProtectedPath, realPathOf } from "../protected-paths.js";
-import { doingOf, FINDING_FORMAT, parseFindings, resultOf } from "./run-results.js";
-import { AGENT_ID } from "./switches.js";
+import { READ_ONLY_MODES } from "./permission-levels.js"; // T-299: one table, also sent in /bootstrap
+import { doingOf, FINDING_FORMAT, parseFindings, pendingOf, resultOf } from "./run-results.js";
+import { AGENT_ID, DSH_AGENT_ID } from "./switches.js";
+import { fromAgent } from "./briefs.js"; // T-375
+import { bringBack, claimLook, LOOK_NOTE } from "./look-again.js"; // T-390 H2
+
+/** T-374: the first message of a read-only look at a session that seems stuck (the hand-off context follows it). */
+export const PEEK_NOTE = "Another agent's session in this folder seems stuck, and the user asked you to take a look. You are read-only here: change no files and run nothing that changes anything. From the conversation and the working changes below, say in a few sentences what it was doing, why it may be stuck, and what should happen next.";
 
 const MAX_GROUPS = 32;
 const MAX_AGENTS = 8;
 const MAX_TEXT = 100_000;
+const MAX_NOTE = 1000;
 const MAX_DIFF = 32_000;
 const MAX_PATCH = 16 * 1024 * 1024;
 const DIFF_ARGS = ["--no-ext-diff", "--no-textconv", "--no-renames"];
@@ -24,7 +31,6 @@ const ROLE_PROMPTS = {
 };
 /** D73 "review together": how many reviewers, the most careful mode each agent has, and what each step is asked. */
 const MAX_REVIEWERS = 4;
-const READ_ONLY_MODES = Object.freeze({ "claude-acp": "plan", "codex-acp": "read-only", "antigravity-acp": "plan" });
 const TOGETHER_PROMPTS = {
 	review: `Review the code this task is about: correctness, security, performance and readability. Report concrete findings with file and line. ${FINDING_FORMAT} Read only: leave every file untouched.`,
 	summary: `Several agents reviewed the task below. Merge their reviews into one list: drop duplicates, order by severity, and say where they disagree. ${FINDING_FORMAT} Read only: leave every file untouched.`,
@@ -44,7 +50,8 @@ const inside = (dir, path) => {
 	return part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part);
 };
 
-function git(cwd, args, { extraEnv, input, limit = 2 * 1024 * 1024, prefix = false, refresh = false } = {}) {
+/** T-221: shared with lib/git-write-service.js (separate-branch sessions, commit, push, switch). */
+export function git(cwd, args, { extraEnv, input, limit = 2 * 1024 * 1024, prefix = false, refresh = false, timeout = 30_000 } = {}) {
 	const binary = resolveGit();
 	if (!binary) throw fail(503, "git-unavailable");
 	return new Promise((resolve, reject) => {
@@ -52,9 +59,9 @@ function git(cwd, args, { extraEnv, input, limit = 2 * 1024 * 1024, prefix = fal
 			...GIT_SAFE_ARGS.filter((arg) => !refresh || arg !== "--no-optional-locks"),
 			"-c", "submodule.recurse=false", "-c", "core.splitIndex=false",
 			"-c", "core.sparseCheckout=false", "-c", "core.untrackedCache=false", "--literal-pathspecs", ...args,
-		], { cwd, env: { ...gitEnv(), GIT_OPTIONAL_LOCKS: refresh ? "1" : "0", GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", ...extraEnv }, encoding: "buffer", maxBuffer: limit, timeout: 30_000, windowsHide: true }, (err, out) => {
+		], { cwd, env: { ...gitEnv(), GIT_OPTIONAL_LOCKS: refresh ? "1" : "0", GIT_ALLOW_PROTOCOL: "", GIT_NO_LAZY_FETCH: "1", ...extraEnv }, encoding: "buffer", maxBuffer: limit, timeout, windowsHide: true }, (err, out, errOut) => {
 			if (!err || (prefix && err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")) resolve(out);
-			else reject(err);
+			else reject(Object.assign(err, { stderrText: errOut?.toString?.() ?? "", stdoutText: out?.toString?.() ?? "" }));
 		});
 		child.stdin.on("error", () => {});
 		child.stdin.end(input);
@@ -75,7 +82,7 @@ function safePath(path) {
 	return path;
 }
 
-async function gitLocation(cwd) {
+export async function gitLocation(cwd) {
 	if (typeof cwd !== "string" || !isAbsolute(cwd)) throw fail(400, "bad-request");
 	safePath(cwd);
 	let path;
@@ -95,7 +102,7 @@ async function gitLocation(cwd) {
 	return { root, path, common, gitDir };
 }
 
-async function repository(cwd) {
+export async function repository(cwd) {
 	const location = await gitLocation(cwd);
 	let base;
 	try {
@@ -240,7 +247,7 @@ async function applyChosen(group, repo, authorize, requireActive) {
 	});
 }
 
-async function branchOf(root) {
+export async function branchOf(root) {
 	try {
 		return withoutNewline(await git(root, ["symbolic-ref", "-q", "HEAD"]));
 	} catch (err) {
@@ -603,31 +610,72 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 		return { groupId: group.id, choice, sessions: group.members.map(sessionRow) };
 	}
 
-	async function handoffContext(source, repo) {
+	/**
+	 * T-310: the earlier session's request, latest turns and command results within the computer's budget
+	 * (lib/acp/handoff-context.js; the last reply alone when its history cannot be read), then the working changes.
+	 */
+	async function handoffContext(source, repo, history, { cut = false } = {}) {
 		const patch = repo && await withSnapshot(repo, (diff) => preview(diff, ["--patch"], MAX_DIFF));
 		return [
-			`Previous assistant reply:\n${source.reply}`,
+			history || (cut ? "" : fromAgent({ sessionId: source.id, agent: source.agentId, what: "its last reply" }, `Previous assistant reply:\n${source.reply}`)), // T-311: a cut has no "last reply"; T-375
 			`Working changes:\n${patch?.text ?? ""}${patch?.truncated ? "\n[Diff truncated]" : ""}`,
-		].join("\n\n");
+		].filter(Boolean).join("\n\n");
 	}
 
+	/**
+	 * With a `note` the new agent starts at once. Without one (T-316's "Continue with X", T-311) nothing runs: the new
+	 * session waits, and the context goes with the user's first message there (`waiting` in the answer).
+	 * `beforeTurn` (T-311): after a checkpoint rollback, only the history before that turn goes over.
+	 */
+	async function contextOf(sourceId, source, device, { beforeTurn, repo }) {
+		const block = await hub.handoffBlock(sourceId, device, { beforeTurn }).catch(() => ({ text: "", turns: 0, omitted: 0 }));
+		return { text: await handoffContext({ ...source, id: sourceId }, repo, block.text, { cut: Boolean(beforeTurn) }), turns: block.turns + block.omitted };
+	}
+	/** T-356: the same context once more, for a waiting session whose process ended (lib/acp/handoff-store.js). */
+	hub.setContextAgain?.(async (row, device) => {
+		const source = await hub.source(row.from, device);
+		return source && visible(device, source.agentId) ? (await contextOf(row.from, source, device, { beforeTurn: row.beforeTurn, repo: await optionalRepository(source.cwd) })).text : null;
+	});
+	/**
+	 * `peek: true` (T-374): another agent takes a read-only look at a session that seems stuck, while it may still run.
+	 * The new session is in the agent's mode that changes nothing (READ_ONLY_MODES; an agent without one is refused),
+	 * gets PEEK_NOTE with the same context as a hand-off, and starts at once. Only on the user's tap on the phone.
+	 */
 	async function handoff(body, device) {
-		const { agentId, sourceSessionId, note = "" } = body ?? {};
-		if (typeof sourceSessionId !== "string" || typeof note !== "string") throw fail(400, "bad-request");
+		const { agentId, sourceSessionId, note = "", beforeTurn, look = false } = body ?? {};
+		const peek = body?.peek ?? look; // T-390 H2: a look is a read-only peek whose answer comes back to the chat
+		if (typeof sourceSessionId !== "string" || typeof note !== "string" || typeof peek !== "boolean" || typeof look !== "boolean" || (look && !peek)) throw fail(400, "bad-request");
+		if (note.trim().length > MAX_NOTE) throw fail(413, "payload-too-large"); // never cut: the user would not know what was lost
+		if (beforeTurn !== undefined && (!Number.isSafeInteger(beforeTurn) || beforeTurn < 1 || peek)) throw fail(400, "bad-request");
+		if (peek && !Object.hasOwn(READ_ONLY_MODES, agentId)) throw fail(409, "no-read-only-mode");
 		await allowed(device, [agentId]);
 		const source = await hub.source(sourceSessionId, device);
 		if (!source || !visible(device, source.agentId)) throw fail(404, "session-not-found");
-		if (source.running) throw fail(409, "turn-running");
+		if (look && source.agentId === agentId) throw fail(409, "look-same-agent"); // ONE other agent
+		if (source.running && !peek) throw fail(409, "turn-running");
+		if (source.remote) throw fail(409, "handoff-remote-folder"); // T-336: its folder is not on this computer
 		const startFrom = async (group) => {
 			if (group?.finishing) throw fail(409, "parallel-group-busy");
 			const item = group?.members.find(({ worktree }) => inside(worktree, realPathOf(source.cwd)));
 			if (group && !item) throw fail(409, "parallel-worktree-changed");
 			const repo = group ? await memberRepo(group, item) : await optionalRepository(source.cwd);
-			const context = await handoffContext(source, repo);
-			await allowed(device, [agentId, source.agentId]);
-			const s = await hub.create(agentId, source.cwd, device);
-			void hub.sendText(s, note.slice(0, 1000), context);
-			return { sessionId: s.id, agentId };
+			const context = await contextOf(sourceSessionId, source, device, { beforeTurn, repo });
+			await allowed(device, [agentId, source.agentId].filter((id) => id !== DSH_AGENT_ID)); // DSH is no catalog agent
+			const release = look ? claimLook(sourceSessionId) : null;
+			let s;
+			try {
+				s = await hub.create(agentId, source.cwd, device, peek ? READ_ONLY_MODES[agentId] : undefined, { handoffFrom: sourceSessionId });
+			} catch (err) {
+				release?.();
+				throw err;
+			}
+			const first = peek ? `${look ? LOOK_NOTE : PEEK_NOTE}${note.trim() ? `\n\n${note.trim()}` : ""}` : note.trim();
+			const waiting = !first;
+			hub.tookOver(s, { from: sourceSessionId, agent: source.agentId, turns: context.turns, beforeTurn, held: waiting ? context.text : "" });
+			if (look) {
+				void hub.sendText(s, first, context.text).then((reason) => bringBack({ hub, device, reviewer: s, sourceId: sourceSessionId, reason }), () => false).finally(release);
+			} else if (!waiting) void hub.sendText(s, first, context.text);
+			return { sessionId: s.id, agentId, ...(waiting ? { waiting } : {}), ...(peek ? { peek } : {}), ...(look ? { look } : {}) };
 		};
 		const group = groupFor(realPathOf(source.cwd));
 		return group ? withGroup(group.id, device, startFrom) : startFrom();
@@ -685,14 +733,6 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 		await Promise.all([...row.live.values()].map((s) => hub.stop(s, "workflow-stopped")));
 	}
 
-	/** The first card a step's session waits on, shaped for the progress screen (D73). */
-	function pendingOf(s) {
-		for (const { frame: f } of s?.approvals?.values() ?? []) {
-			return { approvalId: f.approvalId, toolName: f.toolName, reason: f.reason, options: f.options, ...(f.risk && { risk: f.risk }), ...(f.plan && { plan: true }) };
-		}
-		return null;
-	}
-
 	async function workflow(body, device) {
 		const { cwd, text, roles } = body;
 		if (!isText(text) || !ROLES.every((role) => typeof roles?.[role] === "string")) throw fail(400, "bad-request");
@@ -715,10 +755,12 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 					const step = await track(row, role, agentId, s);
 					let reason;
 					let source;
+					let history = "";
 					try {
 						await allowed(device, [agentId]);
 						reason = await hub.sendText(s, text, context);
 						source = await hub.source(s.id, device);
+						history = await hub.handoffContext(s.id, device).catch(() => ""); // T-310, while the session is still open
 					} finally {
 						await settle(row, step, reason === "end_turn");
 					}
@@ -727,11 +769,11 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 					const next = ROLES[ROLES.indexOf(role) + 1];
 					await allowed(device, [agentId, roles[next]]);
 					const repo = await optionalRepository(target);
-					const snapshot = await handoffContext(source, repo && { ...repo, against: original?.base });
+					const snapshot = await handoffContext(source && { ...source, id: s.id }, repo && { ...repo, against: original?.base }, history);
 					context = `${ROLE_PROMPTS[next]}\n\n${snapshot}`;
 					await allowed(device, [agentId, roles[next]]);
 					if (row.stopped) throw fail(409, "workflow-stopped");
-					s = await hub.create(roles[next], target, device);
+					s = await hub.create(roles[next], target, device, undefined, { handoffFrom: s.id });
 				}
 				row.status = "completed";
 				row.endedAt = Date.now();
@@ -781,15 +823,15 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 						await settle(row, step, reason === "end_turn");
 					}
 					if (reason === "end_turn") step.issues = parseFindings(source?.reply).total; // D78
-					return reason === "end_turn" ? { agentId: step.agentId, reply: source?.reply ?? "" } : null;
+					return reason === "end_turn" ? { agentId: step.agentId, sessionId: s.id, reply: source?.reply ?? "" } : null;
 				}));
 				if (row.stopped) throw fail(409, "workflow-stopped");
 				const done = replies.filter(Boolean);
 				if (!done.length) throw fail(409, "handoff-step-incomplete");
 				await allowed(device, [summarizer]);
 				const share = Math.floor(MAX_DIFF / done.length);
-				const context = [TOGETHER_PROMPTS.summary, ...done.map(({ agentId, reply }) =>
-					`Review by ${agentId}:\n${reply.length > share ? `${reply.slice(0, share)}\n[Review truncated]` : reply}`)].join("\n\n");
+				const context = [TOGETHER_PROMPTS.summary, ...done.map(({ agentId, sessionId, reply }) => fromAgent({ sessionId, agent: agentId, what: "its review" }, // T-375
+					`Review by ${agentId}:\n${reply.length > share ? `${reply.slice(0, share)}\n[Review truncated]` : reply}`))].join("\n\n");
 				const s = await hub.create(summarizer, target, device, READ_ONLY_MODES[summarizer]);
 				const step = await track(row, "summary", summarizer, s);
 				let reason;
@@ -837,6 +879,7 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 			const route = match(sub);
 			return Boolean(route && (route[1] === "parallel" || !route[2]));
 		},
+		busy: () => groups.size > 0 || [...workflows.values()].some((row) => row.status === "running"),
 		canOpen(cwd) {
 			return !cwd || ![...groups.values()].some((group) => (group.finishing || group.revoked) && inside(group.folder, realPathOf(cwd)));
 		},
@@ -917,6 +960,8 @@ export function createParallelRoutes({ hub, catalog, canSee, isPaired, error, di
 				if (err.groupId) return sendJson(res, err.status, { error: err.code, groupId: err.groupId });
 				if (err.status) return error(res, err.status, err.code);
 				if (route === "handoff" && err.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return hub.failure(res, err, body?.agentId ?? body?.roles?.write ?? body?.reviewers?.[0]);
+				// An agent that stopped or did not answer while it was being started is not a Git failure.
+				if (err.code === "exited" || err.code === "timeout") return error(res, 502, "agent-failed", err.code);
 				return error(res, 502, "parallel-git-failed");
 			} finally {
 				requestDevices.delete(device);

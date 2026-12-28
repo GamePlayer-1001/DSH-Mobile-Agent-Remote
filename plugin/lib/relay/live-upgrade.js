@@ -41,27 +41,27 @@ export class OrderedCipher {
       this.carrier(out);
     } else this.baseSend(ciphertext);
   }
-  base(bytes) { this.accept(this.baseNext++, bytes); }
-  envelope(bytes) {
+  base(bytes) { this.accept(this.baseNext++, bytes, null); }
+  envelope(bytes, source) {
     if (bytes.length < 20 || bytes.length > 65500) throw new MuxError("bad carrier frame");
     const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(0);
-    this.accept(seq, bytes.subarray(4));
+    this.accept(seq, bytes.subarray(4), source);
   }
-  accept(seq, bytes) {
+  accept(seq, bytes, source) {
     if (seq < this.next) return; // already authenticated and delivered, never decrypt a duplicate
     if (seq > this.next + this.limits.reorderFrames) throw new MuxError("upgrade reorder window");
     const previous = this.pending.get(seq);
     if (previous) {
-      if (previous.length !== bytes.length || !timingSafeEqual(previous, bytes)) throw new MuxError("conflicting carrier sequence");
+      if (previous.bytes.length !== bytes.length || !timingSafeEqual(previous.bytes, bytes)) throw new MuxError("conflicting carrier sequence");
       return;
     }
     // The frame that is due next is always taken: it is what empties the buffer.
     if (seq !== this.next && this.bytes + bytes.length + this.pending.size * FRAME_COST > this.limits.reorderBytes) throw new MuxError("upgrade reorder bytes");
-    this.pending.set(seq, bytes.slice()); this.bytes += bytes.length;
+    this.pending.set(seq, { bytes: bytes.slice(), source }); this.bytes += bytes.length;
     while (this.pending.has(this.next)) {
-      const frame = this.pending.get(this.next); this.pending.delete(this.next); this.bytes -= frame.length;
-      const plain = this.receive.decrypt(frame); this.next++;
-      this.deliver(plain);
+      const frame = this.pending.get(this.next); this.pending.delete(this.next); this.bytes -= frame.bytes.length;
+      const plain = this.receive.decrypt(frame.bytes); this.next++;
+      this.deliver(plain, frame.source);
     }
   }
   clear() { this.pending.clear(); this.bytes = 0; }
@@ -75,7 +75,10 @@ export class HostLiveUpgrade {
     this.session = session; this.limits = { ...LIVE_LIMITS, ...limits };
     this.id = randomBytes(16).toString("hex"); this.pending = null; this.current = null; this.closed = false;
     this.wire = new OrderedCipher({ send: session.cipherOut, receive: session.cipherIn,
-      baseSend: bytes => session.sendCiphertext(bytes), deliver: plain => session.receivePlain(plain), limits });
+      baseSend: bytes => session.sendCiphertext(bytes), deliver: (plain, source) => {
+        if (source !== this.current) throw new MuxError("frame arrived on the wrong carrier");
+        session.receivePlain(plain);
+      }, limits });
   }
   control(bytes) {
     const msg = liveControl(bytes), s = this.session;
@@ -92,6 +95,7 @@ export class HostLiveUpgrade {
       p.switched = true;
       clearTimeout(p.timer); // the drain has its own, much longer budget
       p.timer = setTimeout(() => { if (this.pending === p) s.kick("upgrade drain timeout", "busy"); }, this.limits.drainMs); p.timer.unref?.();
+      s.beforeCarrierSwitch?.(this.current ?? s, p.candidate);
       this.reply({ op: "barrier", id: p.id }); // last host frame on the old transport
       this.current = p.candidate;
       this.wire.carrier = frame => this.current.mux.sendCarrier(frame);
@@ -118,7 +122,7 @@ export class HostLiveUpgrade {
   }
   data(candidate, bytes) {
     if (this.current !== candidate && this.pending?.candidate !== candidate) throw new MuxError("unbound carrier");
-    this.wire.envelope(bytes);
+    this.wire.envelope(bytes, candidate);
   }
   reply(msg) { if (!this.closed) this.session.mux.sendSignal(encodeLiveControl(msg)); }
   /** Drops the candidate of an unswitched transaction. "busy" = the phone may simply try again. */

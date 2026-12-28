@@ -22,7 +22,9 @@
  */
 import { createCipheriv, createDecipheriv, randomBytes, scrypt } from "node:crypto";
 import { SCOPES } from "./memory/store.js";
+import { companionScope, isCompanionScope } from "./memory/companion-scope.js";
 import { parseHm } from "./notify-copy.js";
+import { RING_MINUTES } from "./assistant-prefs.js";
 import { MAX_IMPORTED_CARDS, validatePersonaCard } from "./persona-cards.js";
 
 /** 文件里的格式标记。读到别的值说明这不是我们的备份，不要试着"尽力解析"。 */
@@ -286,7 +288,7 @@ function validateMemory(raw, index) {
     return { ok: false, reason: "不是对象", index };
   }
   const scope = raw.scope;
-  if (!SCOPES.includes(scope)) {
+  if (!SCOPES.includes(scope) && !isCompanionScope(scope)) {
     return { ok: false, reason: `scope 非法（${String(scope)}）`, index };
   }
   if (typeof raw.text !== "string") {
@@ -372,7 +374,8 @@ export function planRestore(payload, { store, prefs, personaCards } = {}) {
   // 否则「末尾多一个空格」会让同一条记忆被恢复成两条。
   const existing = new Set();
   if (store) {
-    for (const mode of ["work", "life"]) {
+    const hers = Object.keys(store.companionCounts?.() ?? {}).map((key) => [companionScope(key)]); // T-357
+    for (const mode of ["work", "life", ...hers]) {
       for (const m of store.listVisible(mode)) {
         existing.add(`${m.scope}\u0000${m.text.trim()}`);
       }
@@ -428,6 +431,9 @@ export function planRestore(payload, { store, prefs, personaCards } = {}) {
       next.quietHours = { start: String(q.start), end: String(q.end) };
     }
     if (typeof a.breakReminder === "boolean") next.breakReminder = a.breakReminder;
+    if (typeof a.cardNote === "boolean") next.cardNote = a.cardNote; // T-342: the card-format note switch
+    if (RING_MINUTES.includes(a.ringAgainMinutes)) next.ringAgainMinutes = a.ringAgainMinutes; // T-314
+    if (typeof a.phoneNotify === "boolean") next.phoneNotify = a.phoneNotify; // T-315
     if (typeof a.personaCard === "string" && /^[a-z0-9][a-z0-9-]{0,63}$/.test(a.personaCard)) next.personaCard = a.personaCard;
     if (Object.keys(next).length > 0) assistant = next;
   }

@@ -1,5 +1,5 @@
 /**
- * A dependency-free ACP client (Agent Client Protocol v1, stdio transport): newline-delimited JSON-RPC 2.0 over a
+ * A dependency-free ACP client (Agent Client Protocol v1 and v2, stdio transport): newline-delimited JSON-RPC 2.0 over a
  * child process's stdin/stdout (T-88, plan §5.13).
  *
  * Promoted from the prototype that measured the Claude and Codex adapters (docs/research/acp/findings.zh-CN.md,
@@ -8,11 +8,28 @@
  * nothing is recorded: no message, prompt or reply is kept or logged here (rule 5 of docs/archive/EXECUTION-R5.md §0).
  * stderr keeps only its last 4 KB in memory (`stderrTail`, read by the test/acp/verify harness); it is never written out
  * or logged.
+ *
+ * Versions (T-313): with v2 switched on (`maxProtocolVersion: 2`: the computer's `agentHub.acpV2`, or `DSH_ACP_V2=1`),
+ * `initialize` offers v2 (the Preview of 2026-11-20) and falls back to v1. An agent that answers `protocolVersion: 1`
+ * is spoken to in v1 exactly as before; one that refuses v2 (`-32022`, or `-32602` invalid params) is asked again with
+ * v1, once. An agent that answers 2 is spoken to in v2, and its messages are turned back into v1 shapes
+ * (lib/acp/acp-v2.js), so the rest of the plugin reads one protocol. `info.protocolVersion` says which one runs.
+ * Off by default, as the v2 announcement advises: v2 is a Preview. codex-acp 2.12.1 cancelled every MCP tool approval
+ * on v2 without asking; 2.16.0, the version installed now, asks, and passed the Hub's real-agent tests on v2 as on v1
+ * (2026-12-15, T-358). No agent binary is downloaded anywhere in the plugin (adapters come
+ * from npm with a pinned lockfile, lib/acp/install.js; other agents are the user's own installs), so no registry
+ * checksum applies.
  */
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { v1ConfigOptions, v1Info, v1PermissionParams, v1Updates, v2SessionParams } from "./acp-v2.js";
 
-const ACP_PROTOCOL_VERSION = 1;
+/** The newest ACP version this client speaks, and the one offered unless v2 is switched on. */
+export const ACP_PROTOCOL_VERSION = 2;
+const DEFAULT_MAX_VERSION = process.env.DSH_ACP_V2 === "1" ? 2 : 1;
+const SPOKEN = new Set([1, 2]);
+/** Errors that mean "not this version": v2's `Unsupported protocol version`, and a v1 agent's invalid params. */
+const VERSION_REFUSED = new Set([-32022, -32602]);
 const STDERR_KEEP = 4096;
 /** One line from an agent may carry a replayed image; refuse anything larger than this (a runaway agent). */
 const MAX_LINE = 32 * 1024 * 1024;
@@ -38,6 +55,8 @@ export const isAuthError = (err) => {
  * How to spawn a command without a shell interpreting anything. A Windows `.cmd`/`.bat` shim (npm's `claude.cmd`)
  * can only run through cmd.exe, which would read `&`, `|`, `%VAR%`, `^` … in its arguments: so for a shim every
  * argument (and the path) must be plain, else this throws (`code: "unsafe-args"`). Everything else runs directly.
+ * Node joins a shell's arguments with spaces, so for a shim an empty argument is written `""`: left as it is, it
+ * would vanish and the next argument take its place (`claude --setting-sources ""`, T-134).
  * @returns {{ command:string, args:string[], shell:boolean }}
  */
 export function spawnPlan(command, args = [], platform = process.platform) {
@@ -48,7 +67,7 @@ export function spawnPlan(command, args = [], platform = process.platform) {
 	if (!list.every((a) => SAFE.test(a)) || /["%^!\r\n]/.test(String(command))) {
 		throw new AcpError("refusing shell-interpreted arguments for a .cmd/.bat agent", { code: "unsafe-args" });
 	}
-	return { command: `"${command}"`, args: list, shell: true };
+	return { command: `"${command}"`, args: list.map((a) => (a === "" ? '""' : a)), shell: true };
 }
 
 /**
@@ -89,10 +108,16 @@ export function killProcessTree(child) {
 export class AcpClient extends EventEmitter {
 	/**
 	 * @param {LaunchSpec} spec
-	 * @param {{ requestTimeoutMs?:number, spawnImpl?:typeof spawn, clientInfo?:{name:string,version:string} }} [opts]
+	 * @param {{ requestTimeoutMs?:number, spawnImpl?:typeof spawn, clientInfo?:{name:string,version:string}, maxProtocolVersion?:1|2 }} [opts]
 	 */
-	constructor(spec, { requestTimeoutMs = 60_000, spawnImpl = spawn, clientInfo = { name: "dsh-mobile-remote", version: "0" } } = {}) {
+	constructor(spec, { requestTimeoutMs = 60_000, spawnImpl = spawn, clientInfo = { name: "dsh-mobile-remote", version: "0" }, maxProtocolVersion = DEFAULT_MAX_VERSION } = {}) {
 		super();
+		this.maxProtocolVersion = maxProtocolVersion === 1 ? 1 : 2;
+		/** The version agreed in `initialize` (null before). */
+		this.protocolVersion = null;
+		this.toolIds = new Set(); // v2: tool call ids already created
+		this.turns = new Map(); // v2: sessionId -> waiter for the turn's `idle`
+		this.replays = new Map(); // v2: sessionId -> waiter for `replay_complete`
 		this.spec = spec;
 		this.requestTimeoutMs = requestTimeoutMs;
 		this.clientInfo = clientInfo;
@@ -124,6 +149,9 @@ export class AcpClient extends EventEmitter {
 				const err = new AcpError(`agent exited (${this.exitCode})`, { code: "exited" });
 				for (const p of this.pending.values()) p.reject(err);
 				this.pending.clear();
+				for (const w of [...this.turns.values(), ...this.replays.values()]) w.reject(err);
+				this.turns.clear();
+				this.replays.clear();
 				this.emit("exit", this.exitCode);
 				resolve(this.exitCode);
 			};
@@ -205,7 +233,8 @@ export class AcpClient extends EventEmitter {
 				return;
 			}
 			try {
-				const result = await fn(msg.params ?? {}, msg);
+				const params = this.protocolVersion === 2 && msg.method === "session/request_permission" ? v1PermissionParams(msg.params) : msg.params ?? {};
+				const result = await fn(params, msg);
 				this.#send({ id: msg.id, result: result ?? null });
 			} catch (err) {
 				this.#send({ id: msg.id, error: { code: typeof err?.code === "number" ? err.code : -32603, message: String(err?.message ?? "error") } });
@@ -215,10 +244,14 @@ export class AcpClient extends EventEmitter {
 		if (typeof msg.method === "string") {
 			// A listener that throws on a malformed update must not become an unhandled rejection: that ends the host.
 			if (msg.method === "session/update") {
-				try {
-					this.emit("update", msg.params ?? {});
-				} catch (err) {
-					this.emit("bad-update", err);
+				const params = msg.params ?? {};
+				const updates = this.protocolVersion === 2 ? this.#v2Update(params) : [params.update];
+				for (const update of updates) {
+					try {
+						this.emit("update", this.protocolVersion === 2 ? { ...params, update } : params);
+					} catch (err) {
+						this.emit("bad-update", err);
+					}
 				}
 			}
 			return;
@@ -265,35 +298,121 @@ export class AcpClient extends EventEmitter {
 		return this.#send({ method, params });
 	}
 
+	/** v2 `session/update`: settle turn and replay waiters, and turn the update into v1 ones. */
+	#v2Update(params) {
+		const u = params.update ?? {};
+		const sid = params.sessionId;
+		if (u.sessionUpdate === "state_update" && u.state === "running") {
+			const w = this.turns.get(sid);
+			if (w) w.started = true;
+		}
+		// An idle ends the turn only once it is under way (a `running` state, or the prompt's answer): codex-acp sends an
+		// idle of its own before the turn starts (its MCP servers finished loading), which would end the turn at once.
+		if (u.sessionUpdate === "state_update" && u.state === "idle") {
+			const w = this.turns.get(sid);
+			if (w?.started) {
+				this.turns.delete(sid);
+				if (u.error && typeof u.error === "object") w.reject(new AcpError(String(u.error.message ?? "error"), { code: u.error.code, data: u.error.data, method: "session/prompt" }));
+				else w.resolve({ stopReason: typeof u.stopReason === "string" ? u.stopReason : "end_turn", ...(u.usage && typeof u.usage === "object" ? { usage: u.usage } : {}) });
+			}
+		}
+		if (u.sessionUpdate === "replay_complete") {
+			const w = this.replays.get(sid);
+			this.replays.delete(sid);
+			w?.resolve();
+		}
+		return v1Updates(u, this.toolIds);
+	}
+
+	/** A waiter on [map] for [sessionId], settled by #v2Update or the process exiting. */
+	#waitFor(map, sessionId) {
+		let w;
+		const p = new Promise((resolve, reject) => (w = { resolve, reject, started: false }));
+		map.get(sessionId)?.reject(new AcpError("superseded", { code: "superseded" }));
+		map.set(sessionId, w);
+		return p;
+	}
+
 	async initialize({ timeoutMs = 20_000, capabilities } = {}) {
-		const result = await this.request("initialize", {
-			protocolVersion: ACP_PROTOCOL_VERSION,
-			// We read and write no files for the agent and run no terminals: the agent uses its own tools.
-			clientCapabilities: capabilities ?? { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+		// We read and write no files for the agent and run no terminals: the agent uses its own tools.
+		const v1Caps = capabilities ?? { fs: { readTextFile: false, writeTextFile: false }, terminal: false };
+		const ask = (version) => this.request("initialize", {
+			protocolVersion: version,
+			clientCapabilities: v1Caps,
 			clientInfo: this.clientInfo,
+			// v2 names (a v1 agent ignores them): support markers are objects, fs and terminal are gone.
+			...(version >= 2 ? { info: this.clientInfo, capabilities: v1Caps.elicitation ? { elicitation: v1Caps.elicitation } : {} } : {}),
 		}, timeoutMs);
-		this.info = result ?? {};
+		let result;
+		try {
+			result = await ask(this.maxProtocolVersion);
+		} catch (err) {
+			if (this.maxProtocolVersion === 1 || !VERSION_REFUSED.has(err?.code)) throw err;
+			result = await ask(1);
+		}
+		const version = Number(result?.protocolVersion ?? 1);
+		if (!SPOKEN.has(version) || version > this.maxProtocolVersion) {
+			this.kill();
+			throw new AcpError(`unsupported ACP version ${String(result?.protocolVersion).slice(0, 20)}`, { code: "protocol-unsupported", method: "initialize" });
+		}
+		this.protocolVersion = version;
+		this.info = version === 2 ? v1Info(result) : result ?? {};
 		return this.info;
 	}
 
-	newSession(params, timeoutMs) {
-		return this.request("session/new", { mcpServers: [], ...params }, timeoutMs);
+	async newSession(params, timeoutMs) {
+		if (this.protocolVersion !== 2) return this.request("session/new", { mcpServers: [], ...params }, timeoutMs);
+		const r = await this.request("session/new", v2SessionParams({ mcpServers: [], ...params }), timeoutMs);
+		return r && typeof r === "object" ? { ...r, configOptions: v1ConfigOptions(r.configOptions) } : r;
 	}
-	loadSession(params, timeoutMs) {
-		return this.request("session/load", { mcpServers: [], ...params }, timeoutMs);
+	/** v1 `session/load`; in v2 `session/resume` with a replay from the start, settled when the replay is complete. */
+	async loadSession(params, timeoutMs = this.requestTimeoutMs) {
+		if (this.protocolVersion !== 2) return this.request("session/load", { mcpServers: [], ...params }, timeoutMs);
+		const replayed = this.#waitFor(this.replays, params.sessionId);
+		replayed.catch(() => {});
+		const r = await this.request("session/resume", v2SessionParams({ mcpServers: [], ...params, replayFrom: { type: "start" } }), timeoutMs)
+			.catch((err) => {
+				this.replays.delete(params.sessionId);
+				throw err;
+			});
+		let timer;
+		const late = new Promise((_, reject) => {
+			if (timeoutMs > 0) (timer = setTimeout(() => reject(new AcpError("timeout: session/resume replay", { code: "timeout", method: "session/resume" })), timeoutMs)).unref?.();
+		});
+		try {
+			await Promise.race([replayed, late]);
+		} finally {
+			clearTimeout(timer);
+			this.replays.delete(params.sessionId);
+		}
+		return r && typeof r === "object" ? { ...r, configOptions: v1ConfigOptions(r.configOptions) } : r;
 	}
 	listSessions(params = {}, timeoutMs) {
 		return this.request("session/list", params, timeoutMs);
 	}
 	/** A prompt runs as long as the turn: no timeout by default (cancel ends it). */
-	prompt(sessionId, prompt, timeoutMs = 0) {
-		return this.request("session/prompt", { sessionId, prompt }, timeoutMs);
+	async prompt(sessionId, prompt, timeoutMs = 0) {
+		if (this.protocolVersion !== 2) return this.request("session/prompt", { sessionId, prompt }, timeoutMs);
+		// v2: the answer is the message id; the turn ends with `state_update` idle (its stop reason).
+		const ended = this.#waitFor(this.turns, sessionId);
+		ended.catch(() => {});
+		try {
+			await this.request("session/prompt", { sessionId, prompt }, timeoutMs);
+			const w = this.turns.get(sessionId);
+			if (w) w.started = true; // the message is in: the next idle ends its turn
+		} catch (err) {
+			if (this.turns.get(sessionId)) this.turns.delete(sessionId);
+			throw err;
+		}
+		return ended;
 	}
 	cancel(sessionId) {
 		return this.notify("session/cancel", { sessionId });
 	}
-	setConfigOption(sessionId, configId, value, timeoutMs) {
-		return this.request("session/set_config_option", { sessionId, configId, value }, timeoutMs);
+	async setConfigOption(sessionId, configId, value, timeoutMs) {
+		if (this.protocolVersion !== 2) return this.request("session/set_config_option", { sessionId, configId, value }, timeoutMs);
+		const r = await this.request("session/set_config_option", { sessionId, configId, type: typeof value === "boolean" ? "boolean" : "id", value }, timeoutMs);
+		return r && typeof r === "object" ? { ...r, configOptions: v1ConfigOptions(r.configOptions) } : r;
 	}
 
 	/** Force the process down at once (switch turned off, device revoked); its group too, if the adapter exited first. */
