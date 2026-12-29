@@ -245,6 +245,10 @@ export async function handleUsageRoutes(deps, req, res, url, rest, method, miss)
 		if (requirePost(method, res)) return;
 		const body = await readJson(req, res);
 		if (body === undefined) return;
+		// Reject a session-only selection before either settings write, even in a mixed request.
+		if (body.permissionPreset === "auto") {
+			return error(res, 400, "session-only-permission", "自动审查仅限当前会话。请在会话输入框旁的权限菜单中选择，不能设为默认权限。");
+		}
 		// v3.1.5 S1：默认权限预设与会话级两条路径（/sessions 创建、/session-config）同款判据——
 		// 否则手机端可绕过"选择完全访问需显式确认风险"的契约，静默把**全局**默认改成
 		// danger-full-access（之后所有新建会话，含桌面端新建，都无沙箱）。preset 名同样先过
