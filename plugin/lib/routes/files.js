@@ -17,6 +17,7 @@ import { DIGEST_HEADER, fileSha256 } from "../file-digest.js";
 import { handleResumableUpload } from "../resumable-upload.js";
 import { dshFileMentions } from "../file-mentions.js";
 import { searchCode, searchParamsOf } from "../code-search.js";
+import { hasHostCoordinate, localSessionDirectory, workspaceDirectory } from "../workspace-compat.js";
 
 /** Replace a file's content through an already-checked descriptor (legacy upload). */
 function writeFdFully(fd, buf) {
@@ -156,6 +157,8 @@ export async function serveFileDownload({ error, protectedPathError, failureDeta
 }
 
 export async function handleFilesRoutes(deps, req, res, url, rest, method, miss) {
+  if ((rest === "/directories" || rest === "/files" || rest.startsWith("/files/") || rest === "/code-search" || rest === "/file-mentions")
+    && hasHostCoordinate(url.searchParams)) return deps.error(res, 400, "unsupported-host");
   if (rest === "/files/uploads" || rest.startsWith("/files/uploads/")) {
     await handleResumableUpload(deps, req, res, url, rest, method);
     return;
@@ -167,16 +170,15 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 	if (rest === "/workspaces") {
 		if (requireGet(method, res)) return;
 		const registry = ctx.get("workspaceRegistry");
-		const workspaces = registry?.list?.() ?? [];
+		const workspaces = (registry?.list?.() ?? []).map((w) => ({
+			id: w.id, path: workspaceDirectory(registry, w), title: w.title,
+			sessionIds: [...(w.sessionIds ?? [])],
+		}));
+		if (workspaces.some((w) => !w.path)) return error(res, 503, "workspace-unavailable");
 		sendJson(res, 200, {
 			ok: true,
 			// sessionIds = 内核工作区成员关系（与 PC 端分组一致；会话列表据此过滤）
-			workspaces: workspaces.map((w) => ({
-				id: w.id,
-				path: w.path,
-				title: w.title,
-				sessionIds: [...(w.sessionIds ?? [])],
-			})),
+			workspaces,
 		});
 		return;
 	}
@@ -186,6 +188,7 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 			// 新建文件夹（移动端目录选择器内创建）
 			const body = await readJson(req, res);
 			if (body === undefined) return;
+			if (hasHostCoordinate(body)) return error(res, 400, "unsupported-host");
 			const parent = typeof body.path === "string" && body.path !== "" ? normalizeServerPath(body.path) : undefined;
 			const name = typeof body.name === "string" ? body.name.trim() : "";
 			if (name === "" || name === "." || name === ".." || /[\\/:*?"<>|]/.test(name)) return error(res, 400, "invalid-name", "文件夹名不合法");
@@ -289,7 +292,9 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 		if (!sessionId || sessionId.startsWith("acp:")) return error(res, 400, "bad-request", "missing sessionId");
 		const agent = ctx.get("agents")?.get(sessionId) ?? (await deps.resumeDormantAgent?.(sessionId))?.agent;
 		if (!agent) return error(res, 404, "session-not-found");
-		const r = await searchCode(agent?.session?.header?.cwd, searchParamsOf(url.searchParams));
+		const cwd = localSessionDirectory(ctx, agent.session);
+		if (!cwd) return error(res, 409, "local-workspace-unavailable");
+		const r = await searchCode(cwd, searchParamsOf(url.searchParams));
 		if (r.error) return r.error === "path-protected" ? protectedPathError(res) : error(res, r.status, r.error);
 		sendJson(res, 200, { ok: true, ...r.result });
 		return;
@@ -317,21 +322,27 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 		}
 		if (typeof body?.data !== "string" || body.data === "") return error(res, 400, "bad-request", "missing data(base64)");
 		let dir;
+		if (hasHostCoordinate(body)) return error(res, 400, "unsupported-host");
+		if (body.folder != null || body.cwd != null) return error(res, 400, "invalid-upload-location");
+		if (body.sessionId !== undefined && (typeof body.sessionId !== "string" || !body.sessionId)) return error(res, 400, "bad-session-id");
 		const sessionId = typeof body?.sessionId === "string" && body.sessionId !== "" ? body.sessionId : undefined;
+		const registry = ctx.get("workspaceRegistry");
 		if (sessionId) {
 			// v3.1.5（PR #11 P2）：指定了会话就必须解析到该会话的工作目录。
 			// 旧行为在会话不在（休眠/已归档/ID 打错）时静默回退到"首个工作区根"，
 			// 会把文件写进用户根本没指定的工作区，且响应里的 path 看不出异常。
 			const agent = ctx.get("agents")?.get(sessionId);
 			if (!agent) return error(res, 404, "session-not-found");
-			dir = agent.session?.header?.cwd;
+			if (body.workspaceId !== undefined && (!body.workspaceId || registry?.resolveBySession?.(sessionId)?.id !== body.workspaceId)) return error(res, 409, "workspace-mismatch");
+			dir = localSessionDirectory(ctx, agent.session);
 			if (typeof dir !== "string" || dir === "") return error(res, 404, "workspace-not-found", "会话没有可用工作区");
 		} else {
-			const registry = ctx.get("workspaceRegistry");
-			dir = registry?.list?.()?.[0]?.path;
+			const workspace = body.workspaceId === undefined ? registry?.list?.()?.[0] : registry?.get?.(body.workspaceId);
+			if (body.workspaceId !== undefined && (!body.workspaceId || workspace?.id !== body.workspaceId)) return error(res, 404, "workspace-not-found");
+			dir = workspaceDirectory(registry, workspace);
 		}
 		if (typeof dir !== "string" || dir === "") return error(res, 503, "no-workspace", "无法确定目标目录（无工作区）");
-		const target = join(resolve(normalizeServerPath(dir)), name);
+		const target = join(dir, name);
 		if (isProtectedPath(target)) return protectedPathError(res);
 		try {
 			const buf = Buffer.from(body.data, "base64");

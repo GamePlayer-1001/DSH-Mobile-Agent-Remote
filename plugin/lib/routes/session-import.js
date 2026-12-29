@@ -21,6 +21,7 @@ import {
 	MAX_IMPORT_FILE_BYTES, buildSeed, createImportStore, fileSourceId, importError, messagesFromHubEvents, parseExport, summaryOf,
 } from "../session-import.js";
 import { createSession } from "./sessions.js";
+import { hasHostCoordinate } from "../workspace-compat.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 const UPLOAD_TTL_MS = 15 * 60_000;
@@ -144,6 +145,8 @@ async function storeImages(deps, messages) {
 
 async function importSession(deps, req, res, body, preview) {
 	const { error } = deps;
+	if (hasHostCoordinate(body) || hasHostCoordinate(body.source)) return error(res, 400, "unsupported-host");
+	if (body.cwd != null || body.folder != null || body.source?.workspaceId != null) return error(res, 400, "invalid-import-location");
 	const conversation = await loadSource(deps, req, body.source);
 	const labels = labelsOf(body);
 	const existing = conversation.handoff ? null : await existingCopy(deps, conversation.sourceId);
@@ -157,17 +160,21 @@ async function importSession(deps, req, res, body, preview) {
 	if (running.has(conversation.sourceId)) return error(res, 409, "import-busy");
 	running.add(conversation.sourceId);
 	try {
-		const saved = await storeImages(deps, conversation.messages);
-		const seed = buildSeed(conversation, { labels, images: (m) => saved.get(m) ?? [] });
 		const folder = usableFolder(conversation.folder);
 		if (conversation.handoff && !folder) return error(res, 409, "handoff-remote-folder"); // never go on in another folder
-		const made = await createSession(deps, res, folder ? { cwd: folder } : {}, { seed });
+		if (conversation.folder && !folder && body.workspaceId === undefined) return error(res, 409, "import-folder-unavailable");
+		const seed = async () => {
+			const saved = await storeImages(deps, conversation.messages);
+			return buildSeed(conversation, { labels, images: (m) => saved.get(m) ?? [] });
+		};
+		const rememberImport = sessionId => {
+			if (conversation.handoff) return;
+			try { store.set(conversation.sourceId, sessionId); }
+			catch (err) { deps.ctx.logger.warn?.(`mobile-remote: import not remembered: ${err?.message ?? err}`); }
+		};
+		const location = { cwd: folder, workspaceId: body.workspaceId };
+		const made = await createSession(deps, res, location, { seed, rememberImport });
 		if (!made) return; // answered
-		if (!conversation.handoff) try {
-			store.set(conversation.sourceId, made.sessionId);
-		} catch (err) {
-			deps.ctx.logger.warn?.(`mobile-remote: import not remembered: ${err?.message ?? err}`);
-		}
 		if (body.source.kind === "file") uploads.delete(body.source.uploadId);
 		sendJson(res, 200, { ok: true, sessionId: made.sessionId, messageCount: conversation.messages.length });
 	} finally {
@@ -181,10 +188,11 @@ export async function handleSessionImportRoutes(deps, req, res, url, rest, metho
 		return NOT_HANDLED;
 	}
 	if (method !== "POST") return deps.error(res, 405, "method-not-allowed");
+	if (hasHostCoordinate(url.searchParams)) return deps.error(res, 400, "unsupported-host");
 	if (rest === "/sessions/import/file") return receiveFile(deps, req, res, url);
 	const body = await deps.readJson(req, res);
 	if (body === undefined) return;
-	if (!body || typeof body !== "object") return deps.error(res, 400, "bad-request");
+	if (!body || typeof body !== "object" || Array.isArray(body)) return deps.error(res, 400, "bad-request");
 	try {
 		await importSession(deps, req, res, body, rest === "/sessions/import/preview");
 	} catch (err) {

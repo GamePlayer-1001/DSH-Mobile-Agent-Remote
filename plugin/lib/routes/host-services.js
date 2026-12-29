@@ -22,6 +22,7 @@ import { createSessionInfoRoutes } from "../host-session-info.js";
 import { createSessionSearchRoutes } from "../host-session-search.js";
 import { createTeamRoutes } from "../host-team.js";
 import { createTimelineRoutes } from "../host-timeline.js";
+import { legacyLocalHost } from "../workspace-compat.js";
 import { phoneAuthorization, phoneOnly } from "./plugin-update.js";
 import { updateControl } from "../update-control.js";
 import { NOT_HANDLED } from "./route-groups.js";
@@ -35,7 +36,7 @@ function handlersFor(deps) {
 	const ctx = deps.ctx;
 	const logger = ctx?.logger;
 	h = {
-		schedules: createScheduleRoutes({ service: () => ctx.get("schedule"), logger }),
+		schedules: createScheduleRoutes({ service: () => ctx.get("schedule"), registry: () => ctx.get("workspaceRegistry"), logger }),
 		search: createSessionSearchRoutes({
 			service: () => ctx.get("sessionQuery"),
 			// T-137: the Agent Hub's held histories too (read when asked: the Hub can be switched on later).
@@ -85,6 +86,8 @@ function handlersFor(deps) {
 		}),
 		execHost: createExecHostRoutes({
 			apiRpc: (...args) => deps.apiRpc(...args),
+			workspaceHosts: () => Boolean(ctx.get("workspaceRegistry")?.environments || ctx.get("execHostPolicy")),
+			localOnly: () => legacyLocalHost(ctx),
 			toolExecHosts: () => ctx.get("toolExecHosts"),
 			sessions: () => ctx.get("sessions"),
 			projections: () => ctx.get("sessionProjections"),

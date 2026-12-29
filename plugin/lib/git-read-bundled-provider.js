@@ -4,6 +4,7 @@ import { isAbsolute, relative, resolve, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { isProtectedFile, isProtectedPath, isStillAt } from "./protected-paths.js";
 import { FILTER_CONFIG_RE, GIT_SAFE_ARGS, filterOverrides, gitEnvOverlay, resolveGit } from "./git-safe.js";
+import { workspacePaths } from "./workspace-compat.js";
 
 const UNTRACKED_PREVIEW_MAX = 512 * 1024;
 const SIGNATURE_SAMPLE_BYTES = 4096;
@@ -73,8 +74,7 @@ export function createBundledGitReadProvider(ctx) {
 	};
 	// 真实 cordis 的 ctx 读没声明的属性会抛错，所以兜底读取也要 try。
 	const subprocess = () => get("subprocess") ?? (() => { try { return ctx.subprocess; } catch { return undefined; } })();
-	const workspaces = () => (get("workspaceRegistry")?.list?.() ?? [])
-		.map((entry) => entry?.path).filter((path) => typeof path === "string" && path !== "");
+	const workspaces = () => workspacePaths(get("workspaceRegistry"));
 	const inside = (child, parent) => {
 		const value = relative(resolve(parent), resolve(child));
 		return value === "" || (value !== ".." && !value.startsWith(`..${sep}`) && !isAbsolute(value));

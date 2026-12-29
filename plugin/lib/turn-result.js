@@ -749,9 +749,22 @@ export function dshEventAdapter(tracker, { blocksToText, onToolCall, checkpoints
 		const key = session?.id;
 		if (!key || !event) return;
 		const d = event.data ?? {};
-		// T-132: every call (subagents' too, card or no card) for its approval's risk (lib/approval-risk.js).
-		if (event.type === "tool/call") onToolCall?.({ callId: d.callId, name: d.name, args: d.arguments, cwd: session.header?.cwd });
-		if (session.header?.origin === "subagent") {
+		const cwd = session.header?.cwd;
+		const subagent = session.header?.origin === "subagent";
+		// Risk classification still runs on a remote host, without a local diff.
+		if (event.type === "tool/call") onToolCall?.({ callId: d.callId, name: d.name, args: d.arguments, cwd });
+		const invalidLocation = !cwd || event.type === "workspace-root/change";
+		if (!subagent) {
+			// Observe both boundaries even when tool events lack a local directory.
+			if (event.type === "turn/start") void checkpoints?.turnStart({ sessionId: key, cwd, turn: d.turn });
+			else if (event.type === "turn/end") void checkpoints?.turnEnd({ sessionId: key, cwd, turn: d.turn, endSeq: event.seq });
+			else if (invalidLocation) checkpoints?.invalidateTurn?.(key);
+		}
+		if (invalidLocation) {
+			tracker.cancel?.({ key });
+			return;
+		}
+		if (subagent) {
 			// A subagent's files are its parent turn's: they must survive the card's narrowing to the turn's own writes.
 			const parent = session.header.parentSession;
 			const owner = tracker.has?.(parent) ? parent : owners.get(parent);
@@ -764,8 +777,7 @@ export function dshEventAdapter(tracker, { blocksToText, onToolCall, checkpoints
 		}
 		switch (event.type) {
 			case "turn/start":
-				tracker.start({ key, cwd: session.header?.cwd, turn: d.turn });
-				void checkpoints?.turnStart({ sessionId: key, cwd: session.header?.cwd, turn: d.turn }); // T-311
+				tracker.start({ key, cwd, turn: d.turn });
 				break;
 			case "tool/call":
 				tracker.toolCall({ key, callId: d.callId, name: d.name, args: d.arguments });
@@ -795,7 +807,6 @@ export function dshEventAdapter(tracker, { blocksToText, onToolCall, checkpoints
 			}
 			case "turn/end":
 				void tracker.end({ key, turn: d.turn, reason: d.reason?.kind });
-				void checkpoints?.turnEnd({ sessionId: key, turn: d.turn, cwd: session.header?.cwd, endSeq: event.seq }); // T-311
 				break;
 			default:
 				break;

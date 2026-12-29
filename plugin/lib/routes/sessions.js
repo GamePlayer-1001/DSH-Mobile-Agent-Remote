@@ -8,7 +8,8 @@
 import { sideQuestionForks } from "../side-question.js";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
-import { normalizeServerPath, requestAbort } from "../api-helpers.js";
+import { requestAbort } from "../api-helpers.js";
+import { attachSession, hasHostCoordinate, legacyHeaderDirectory, localSessionDirectory, sessionDestination } from "../workspace-compat.js";
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { rpcError } from "../rpc-adapter.js";
 import { defaultModelForNewSession } from "../default-model.js";
@@ -24,31 +25,25 @@ import { markPhoneSession } from "../card-note.js"; // T-342
  * `seed`, the history the new session starts with. Answers `{ sessionId, agentId, preset }`; on a failure it has
  * answered `res` itself and returns undefined.
  */
-export async function createSession(deps, res, body, { seed } = {}) {
+export async function createSession(deps, res, body, { seed, rememberImport } = {}) {
 	const { apiRpc, applyPermissionPreset, ctx, error, failureDetail } = deps;
+	if (!body || typeof body !== "object" || Array.isArray(body)) return error(res, 400, "bad-request", "a JSON object");
 	const agents = ctx.get("agents");
 	if (!agents) return error(res, 503, "agents-unavailable");
-	// 工作目录：对齐 PC 端 session.create 优先级
-	// 请求参数 cwd → 当前 workspace 根 → 活跃会话工作目录 → 进程目录
-	let cwd;
-	try {
-		// v3.1.1(issue #5)：cwd 同样归一化——旧版 App 在 WSL 上把工作区路径拼成 `\home\user`，
-		// 直接进 agents.create 会在 Linux 上取到不存在的目录（建会话失败或 cwd 变脏）。
-		if (typeof body.cwd === "string" && body.cwd !== "") cwd = normalizeServerPath(body.cwd);
-		if (!cwd) {
-			const registry = ctx.get("workspaceRegistry");
-			const workspaces = registry?.list?.();
-			if (workspaces && workspaces.length > 0) cwd = workspaces[0].path;
-		}
-		if (!cwd) {
-			for (const agent of agents.list()) {
-				if (agent.session?.header?.cwd) { cwd = agent.session.header.cwd; break; }
-			}
-		}
-		if (!cwd) cwd = process.cwd();
-	} catch {
-		cwd = process.cwd();
+	if (hasHostCoordinate(body)) return error(res, 400, "unsupported-host");
+	if (body.permissionPreset !== undefined && (typeof body.permissionPreset !== "string" || !body.permissionPreset)) {
+		return error(res, 400, "invalid-permission-preset");
 	}
+	if (body.permissionPreset === "danger-full-access" && body.confirmDanger !== true) {
+		return error(res, 400, "risk-confirmation-required", "选择完全访问需显式确认风险");
+	}
+	const prepare = typeof seed === "function";
+	if (seed !== undefined && !prepare && !Array.isArray(seed)) return error(res, 400, "invalid-session-history");
+	const importing = prepare || seed?.length > 0;
+	const data = importing ? ctx.get("sessionData") : undefined;
+	const canImportData = typeof agents.createFromData === "function" && typeof data?.create === "function";
+	let fromData = importing && Boolean(ctx.get("workspaceRegistry")?.environments);
+	if (fromData && !canImportData) return error(res, 503, "session-import-unavailable");
 	const agentPresets = ctx.get("agentPresets");
 	let preset = typeof body.preset === "string" && body.preset !== "" ? body.preset : undefined;
 	if (preset === undefined && agentPresets) preset = agentPresets.defaultId;
@@ -91,71 +86,51 @@ export async function createSession(deps, res, body, { seed } = {}) {
 		selected = found.selected;
 	}
 	if (!selected?.provider || !selected?.model) return error(res, 400, "no-model-available", "当前部署未配置默认模型，无法创建会话");
-	// v3.2.3（issue #50）：建会话前先确认 cwd 有归属工作区。
-	// 内核工作区实体（WorkspaceEntity.attachSession）要求会话 header.cwd 与工作区根**完全相等**，
-	// 而 App 的目录选择器可以选到任意目录（含新建文件夹）。cwd 不属于任何已注册工作区时，
-	// 该会话就成了"孤儿"：本次 attach 静默失败，下次 dsh 启动 bootstrap 再 attach 会抛错
-	// → 整个进程 fatal load failure（实测可让 web/SSH/IM 全部入口一起下线，反代侧 502）。
-	// 因此：已注册则复用，未注册则注册成新工作区，并把 cwd 归一为工作区规范路径。
-	let sessionWorkspace = null;
-	const workspaceRegistry = ctx.get("workspaceRegistry");
-	if (workspaceRegistry && cwd) {
-		let exact = null;
-		try {
-			exact = (await workspaceRegistry.resolveByPath?.(cwd)) ?? null;
-		} catch {
-			exact = null; // 路径不可解析（不存在/非目录）→ 交给下面的 create 给出明确错误
-		}
-		if (!exact && typeof workspaceRegistry.create === "function") {
-			try {
-				exact = await workspaceRegistry.create(cwd);
-			} catch {
-				return error(res, 400, "cwd-not-a-directory", `工作目录不可用：${cwd}`);
-			}
-		}
-		if (exact?.path) {
-			// realpath 归一后的工作区路径才是 attach 能匹配的 cwd（符号链接/大小写差异会再次失配）
-			sessionWorkspace = exact;
-			cwd = exact.path;
-		} else if (typeof workspaceRegistry.create !== "function") {
-			// 旧宿主未暴露 create：保留原「逐级向上找最近已注册工作区」的尽力而为路径
-			// （不改写 cwd，attach 仍可能被内核拒绝，但至少不阻断建会话）
-			const sepChar = cwd.includes("\\") ? "\\" : "/";
-			let p = cwd;
-			while (p.includes(sepChar)) {
-				p = p.slice(0, p.lastIndexOf(sepChar));
-				if (!p || p.length <= 2) break; // 到盘符根为止
-				try {
-					sessionWorkspace = (await workspaceRegistry.resolveByPath?.(p)) ?? null;
-					if (sessionWorkspace) break;
-				} catch {
-					break;
-				}
-			}
-		}
+	let destination;
+	try {
+		destination = await sessionDestination(ctx, body);
+	} catch (err) {
+		if (err?.status && /^(?:workspace-|invalid-workspace-id|cwd-not-a-directory)/.test(err.code)) return error(res, err.status, err.code);
+		return error(res, 400, "cwd-not-a-directory");
 	}
 	const sessionId = randomUUID();
-	// v2.7.2 review：danger-full-access 确认校验必须在建会话之前（否则失败留下孤儿会话）
-	if (typeof body.permissionPreset === "string" && body.permissionPreset === "danger-full-access" && body.confirmDanger !== true) {
-		return error(res, 400, "risk-confirmation-required", "选择完全访问需显式确认风险");
-	}
 	try {
+		// Import preparation may write attachments. Validate the model, preset,
+		// import services and workspace destination before invoking it.
+		if (prepare) {
+			seed = await seed();
+			if (!Array.isArray(seed) || !seed.length) return error(res, 400, "invalid-session-history");
+		}
+		const meta = { cwd: destination.cwd, agentPreset: preset };
 		const start = {
 			agentOptions: { provider: selected.provider, model: selected.model },
 			...(setup !== undefined ? { setup } : {}),
 		};
-		const meta = { cwd, agentPreset: preset };
 		let handle;
-		try {
-			handle = await agents.create({ sessionId, meta, ...start, ...(seed !== undefined ? { seed } : {}) });
-		} catch (err) {
-			// DSH 0.4: `agents.create` starts an empty session only and refuses a seed (AGENT_INVALID_OPTIONS, before
-			// anything is stored). History goes in as the host's own chat import does it: writable data from
-			// `sessionData.create`, handed to `agents.createFromData`, which owns it from then on.
-			const sessionData = ctx.get("sessionData");
-			if (seed === undefined || err?.code !== "AGENT_INVALID_OPTIONS" || typeof agents.createFromData !== "function" || typeof sessionData?.create !== "function") throw err;
-			handle = await agents.createFromData(await sessionData.create(sessionId, meta, { seed }), start);
+		if (!fromData) {
+			try {
+				handle = await agents.create({ sessionId, meta, ...start, ...(importing ? { seed } : {}) });
+			} catch (err) {
+				// The constructor can change independently of the workspace registry.
+				// This rejection happens before the host opens a writer.
+				if (!importing || err?.code !== "AGENT_INVALID_OPTIONS" || !canImportData) throw err;
+				fromData = true;
+			}
 		}
+		if (fromData) {
+			// The host owns the writer once createFromData is called, even if startup fails.
+			const writable = await data.create(sessionId, meta, { seed });
+			try {
+				handle = await agents.createFromData(writable, start);
+			} catch {
+				// The header may already be durable. The host owns the writer and
+				// its cleanup. Do not retry or remove a possibly persisted session.
+				rememberImport?.(sessionId);
+				return sendJson(res, 500, { error: "session-import-start-failed", sessionId, detail: "导入启动失败，可能已留下会话。请先按编号检查，请勿重复导入。" });
+			}
+		}
+		// Record the new copy before any later configuration or attachment failure.
+		if (importing) rememberImport?.(sessionId);
 		try {
 			const effort = body.reasoningEffort ?? (explicitModel ? undefined : selected.reasoningEffort);
 			await apiRpc("session.selectModel", {
@@ -165,17 +140,16 @@ export async function createSession(deps, res, body, { seed } = {}) {
 			if (typeof body.permissionPreset === "string") applyPermissionPreset(handle.agent.session, body.permissionPreset);
 		} catch (err) {
 			try { await handle?.dispose?.(); } catch { /* 保留原始配置错误 */ }
+			if (importing) {
+				const [status, code] = rpcError(err, "session-configuration-failed");
+				return sendJson(res, status, { error: code, sessionId, detail: "导入后会话配置失败。请先按编号检查，请勿重复导入。" });
+			}
 			return error(res, ...rpcError(err, "session-configuration-failed"));
 		}
-		// 归属工作区：建会话前已解析/注册（见上方 v3.2.3 说明），这里只做 attach。
-		// v3.2.3（issue #50）：原实现是 `workspace?.attachSession(sessionId)` 且未 await——
-		// 未注册 cwd 走到"向上找祖先工作区"分支时必然抛错，既逃过 try/catch 又留下孤儿会话。
-		if (sessionWorkspace) {
-			try {
-				await sessionWorkspace.attachSession(sessionId);
-			} catch (err) {
-				ctx.logger.warn?.(`mobile-remote: 会话 ${sessionId} 未能附着到工作区 ${sessionWorkspace.path}：${err?.message ?? err}`);
-			}
+		try {
+			await attachSession(destination, sessionId);
+		} catch {
+			return sendJson(res, 409, { error: "workspace-attach-failed", sessionId, detail: "会话已创建，但未能确认工作区归属，请勿重复新建。" });
 		}
 		markPhoneSession(sessionId); // T-342: its turns get the card-format note (lib/card-note.js)
 		return { sessionId, agentId: handle.agent.id, preset };
@@ -194,6 +168,7 @@ export async function handleSessionsRoutes(deps, req, res, url, rest, method, mi
 	} = deps;
 	if (rest === "/sessions" && method === "POST") {
 		// 新建会话（移动端 v2）
+		if (hasHostCoordinate(url.searchParams)) return error(res, 400, "unsupported-host");
 		const body = await readJson(req, res);
 		if (body === undefined) return;
 		const made = await createSession(deps, res, body);
@@ -300,7 +275,9 @@ export async function handleSessionsRoutes(deps, req, res, url, rest, method, mi
 				list.push({
 					id: r.header.id,
 					createdAt: r.header.createdAt,
-					cwd: r.header.cwd,
+					// A cold list row has no execution-host projection. Its original
+					// header path may be a stale local placeholder for a remote folder.
+					cwd: live ? localSessionDirectory(ctx, live) : legacyHeaderDirectory(ctx, r.header),
 					live: r.live,
 					title,
 					archived: archived.has(r.header.id),
@@ -319,7 +296,7 @@ export async function handleSessionsRoutes(deps, req, res, url, rest, method, mi
 				list.push({
 					id: session?.id ?? "",
 					createdAt: h?.createdAt,
-					cwd: h?.cwd,
+					cwd: localSessionDirectory(ctx, session),
 					live: true,
 					// Phase 0(S8)：与 records 分支同款兜底短码，标题永不裸 null
 					title: sessionTitleOf(session) ?? untitledSessionTitle(session?.id ?? "", session), // T-386

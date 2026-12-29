@@ -5,6 +5,7 @@
 import { clampText } from "./api-helpers.js";
 import { receiptView } from "./host-timeline.js";
 import { streamTiming } from "./usage-history.js";
+import { IMPORTED_MESSAGE_SOURCE } from "./session-import.js";
 
 export const EVENT_TIMELINE_CAPABILITIES = {
 	version: 1,
@@ -146,9 +147,9 @@ export const isVisibleConversationMessage = (event) => {
 		if (!message || typeof message !== "object") return false;
 		return blocksToText(message.content).trim() !== "";
 	}
-	// user/message：只认真人发言（source.kind === "user" 或无 source 的旧内核）
+	// Both ordinary prompts and imported conversation bubbles are visible.
 	const kind = event?.data?.source?.kind;
-	return kind === undefined || kind === null || kind === "user";
+	return kind === undefined || kind === null || kind === "user" || kind === IMPORTED_MESSAGE_SOURCE;
 };
 
 /** T-212: a conversation reference block (lib/conversation-mentions.js) goes to the agent, not into the person's bubble. */
@@ -624,4 +625,12 @@ export function summarizeEvent(event, options = {}) {
 		...summary,
 		detail: { available: true, seq: event.seq, ...detailTextCharsHint(event), ...(options.compactTools && event.type === "tool/result" && core.data?.isError !== true ? { compact: true } : {}) },
 	};
+}
+
+/** Legacy phones use sourceKind as the bubble style. Only translate the
+ * final display copy. Host logs, details and agent handoffs keep the source. */
+export function phoneTimelineEvent(event, options) {
+	const view = summarizeEvent(event, options);
+	if (view.type !== "user/message" || view.data?.sourceKind !== IMPORTED_MESSAGE_SOURCE) return view;
+	return { ...view, data: { ...view.data, sourceKind: "user", imported: true, importedSource: IMPORTED_MESSAGE_SOURCE } };
 }

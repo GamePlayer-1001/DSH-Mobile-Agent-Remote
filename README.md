@@ -26,7 +26,8 @@ dsh plugin --profile web add @dsh-mobile/mobile-remote
 - **风险与权限 / Risks and permissions:**
   - 插件在电脑上开一个带访问口令的 HTTP 服务（默认只服务局域网），可读写本机 DSH 会话、模型与权限配置；口令泄露等于交出远程操作权。 / The plugin runs a token-protected HTTP service on the computer (LAN only by default) that can read and change DSH sessions, models and permission settings; a leaked token gives remote control.
   - 外部服务都是可选的：端到端加密中继（`wss://dsh.claud.ing`，电脑配对过手机后才连接，`relay.enabled: false` 可关闭）、推送通道（Server酱 / ntfy / Bark）。长期记忆默认关闭，只存本机。 / External services are optional: the end-to-end encrypted relay (`wss://dsh.claud.ing`, used only after a phone has been paired; `relay.enabled: false` turns it off) and push channels (Server Chan / ntfy / Bark). Long-term memory is off by default and stays on the computer.
-- **兼容性 / Compatibility:** Node `>=24.9.0`，DSH `>=0.2.1-rc.2 <0.4.0-0`；手机端 iPhone / iPad（iOS 15+）与 Android 7.0+。 / Node `>=24.9.0`, DSH `>=0.2.1-rc.2 <0.4.0-0`; phones: iPhone / iPad (iOS 15+) and Android 7.0+.
+- **兼容性 / Compatibility**　Node `>=24.9.0` · DSH `>=0.2.1-rc.2 <0.5.0-0` · iPhone / iPad (iOS 15+) · Android 7.0+
+  - DSH 0.4 同一目录可对应多个工作区。遇到歧义时请用工作区 ID 新建会话。执行主机由桌面工作区决定，手机只能查看。 / DSH 0.4 allows several workspaces to share a folder. Supply `workspaceId` when a folder is ambiguous. The phone shows the execution host selected by the desktop workspace and cannot change it.
 - **许可证 / License:** [MIT](LICENSE)
 - 本项目由个人维护，与 DeepSeek AI 无隶属关系，不是官方项目。 / Maintained by an individual; not affiliated with DeepSeek AI and not an official project.
 

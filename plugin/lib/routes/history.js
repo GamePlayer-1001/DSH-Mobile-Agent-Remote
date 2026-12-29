@@ -8,7 +8,7 @@
 import { redactPathText, requestAbort } from "../api-helpers.js";
 import { requireGet, sendJson } from "../http-util.js";
 import { hasPagedRead, readHistoryWindow } from "../session-pages.js";
-import { detailEventFor, isDetailVisibleType, isTimelineRecord, summarizeEvent } from "../timeline.js";
+import { detailEventFor, isDetailVisibleType, isTimelineRecord, phoneTimelineEvent } from "../timeline.js";
 import { EVENT_DETAIL_MAX_BYTES, TURN_OUTLINE_TIMEOUT_MS, classifyEventDetailReadError, classifyTurnOutlineReadError, raceWithDeadline, turnOutlineStateOf } from "../turn-outline.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
@@ -208,7 +208,7 @@ export async function handleHistoryRoutes(deps, req, res, url, rest, method, mis
 			...(degraded ? { degraded: true, historyMode: "current-surface" } : {}),
 			after: events.length ? events[events.length - 1].seq : 0,
 			hasMore,
-			events: events.map(event => summarizeEvent(event, { compactTools: url.searchParams.get("compact") === "tools-v1" })),
+			events: events.map(event => phoneTimelineEvent(event, { compactTools: url.searchParams.get("compact") === "tools-v1" })),
 		});
 		return;
 	}

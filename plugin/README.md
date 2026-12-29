@@ -249,7 +249,9 @@ pushUrls:
 
 ## 兼容性
 
-- **dsh 版本**：当前在 DSH 0.2.x（npm 最新是 0.2.2-rc.5）上适配；`package.json` 的 `engines.dsh` 声明 `>=0.2.1-rc.2 <0.4.0-0`（3.3.1 起；更老的宿主会把人格卡和记忆里的 `{{…}}` 当模板变量，一条就让每轮对话出错，请升级 DSH；3.4.0 及更早的插件版本已在 npm 标记弃用），`engines.node` 是 `>=24.9.0`（与 DSH 自己的要求一致）。更早的基线：v3.1.2/v3.1.3 为 **`0.1.2-rc.1` 服务包 = DSH Desktop v2.0.5**（approval/request 瀑布 answerer、`$events` 远程事件双端审批、RPC 网关直通、桌面浏览器门禁适配）；v3.0.0–v3.1.1 为 **`0.1.1-rc.2` = DSH Desktop v2.0.2**（`commands.execute` 四参、桌面版强制回环 → LAN 桥）。更低版本按功能降级，服务依赖与降级行为详见 **[Part 09](docs/CONSOLIDATED-DOCUMENTATION.en.md#part-09)**
+- **宿主版本**　DSH `>=0.2.1-rc.2 <0.5.0-0`，Node `>=24.9.0`。较早的 DSH 会把人格卡和记忆里的 `{{…}}` 当模板变量，可能导致每轮对话出错。3.4.0 及更早的插件版本已在 npm 标记弃用。服务依赖与降级行为详见 [Part 09](docs/CONSOLIDATED-DOCUMENTATION.en.md#part-09)。
+- **DSH 0.4.0-rc.1**　工作区列表的 `path` 表示默认环境的主目录。新建会话、导入历史和修改定时任务目标可传 `workspaceId`。同一主目录属于多个工作区时，只传目录会收到 409。旧客户端遇到这种情况可在桌面对应工作区中创建会话。创建后挂载失败时请按返回的 `sessionId` 检查归属，避免重复创建。
+- **执行主机**　0.4 的远程工作区在桌面选择，手机可查看已有选择。无法确认本地执行的会话不能使用本机 Git 和会话目录上传等功能。升级宿主前请备份工作区、定时任务和会话数据，旧版宿主无法直接读取迁移后的存储或新事件。
 - **平台（App）**：iPhone / iPad（App Store，iOS 15+）；Android 7.0+ 全品牌（渲染 Impeller 自动回退；实测小米 17 Pro Max）。iOS 与 Android 的功能差异见 [Part 09 §4](docs/CONSOLIDATED-DOCUMENTATION.en.md#part-09)
 - **平台（桌面）**：Windows/macOS；命令行 dsh web 与桌面端均支持（纯 headless 形态插件静默无操作）
 - **个性化**：模型/权限/Agent 预设动态读取 PC 端真实目录，用户自定义自动出现；自定义动作经 `mobileActions` 注册自动上架
