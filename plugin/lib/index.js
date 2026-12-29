@@ -65,6 +65,7 @@ import { kindLabelOf, notifyBody, notifyHeadline, parseHm, shouldSuppressForQuie
 import { askDetail, createApprovalRisk } from "./approval-risk.js"; // T-132
 import { compareSessionsForList, latestMessageTimeOf, planMessageTimePrune } from "./session-list.js";
 import { STREAM_CURSOR_HEADER, createStreamLog } from "./event-stream-log.js"; import { pingDue, quietAllows, wantsQuiet } from "./quiet-stream.js"; // T-225
+import { createSseBackpressureGuard } from "./sse-backpressure.js";
 import { createFirstLines } from "./session-first-line.js"; // T-386
 import { EVENT_TIMELINE_CAPABILITIES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isTimelineRecord, isVisibleConversationMessage, markWristMessage, stripConversationReferences, summarizeEvent } from "./timeline.js";
 import { SEEDED_PREFIX_ERROR_MESSAGE, classifyTurnOutlineReadError, createTurnOutlineQueue, raceWithDeadline, turnOutlineCapabilityOf, turnOutlineStateOf } from "./turn-outline.js";
@@ -1621,26 +1622,29 @@ export function apply(ctx, configInput) {
 	// ── SSE 事件桥 ──────────────────────────────────────────────
 	const connections = new Set();
 	const streamLog = createStreamLog(); // T-225: numbered frames, replayed to a stream that reconnects with a cursor
-	const dropConn = (res) => {
+	const releaseConn = (res) => {
 		connections.delete(res);
+		pressure.clear(res);
+	};
+	const dropConn = (res) => {
+		releaseConn(res);
 		try {
 			res.destroy();
 		} catch {
 			// 已销毁
 		}
 	};
+	const pressure = createSseBackpressureGuard((res, reason) => {
+		dropConn(res);
+		logger.warn(`mobile-remote: dropping slow SSE client (backpressure ${reason})`);
+	});
 	const broadcast = (frame) => {
 		const line = streamLog.line(frame); const quiet = quietAllows(frame);
 		for (const res of connections) {
 			if (res.dshQuiet && !quiet) continue; // T-370
 			try {
 				res.write(line); if (res.dshQuiet) res.dshWroteAt = Date.now();
-				// v2.7.2 review(M5)：SSE 背压保护——慢客户端（弱网/后台）socket 缓冲满时
-				// 帧会无限堆积内存；未确认字节超阈值直接踢掉（客户端会自动重连 + /history 补漏）
-				if (typeof res.writableLength === "number" && res.writableLength > 256 * 1024) {
-					logger.warn("mobile-remote: dropping slow SSE client (backpressure)");
-					dropConn(res);
-				}
+				pressure.check(res);
 			} catch {
 				// 写失败（半开/客户端已死）→ 立即清理僵尸连接，避免占用 maxConnections 配额
 				dropConn(res);
@@ -1773,9 +1777,9 @@ export function apply(ctx, configInput) {
 		//（此前 close/error 监听在写完后才挂,握手即断的死连接靠 25s 心跳兜底）
 		res.dshQuiet = wantsQuiet(req); res.dshWroteAt = Date.now(); // T-370
 		res.dshVia = via; phoneActions.attach(res, req); toolbox.attach(res, req); screenControl.attach(res, req); // T-41, T-52: a phone that announced `x-dsh-phone-actions` makes the phone tools available
-		res.on("close", () => connections.delete(res));
+		res.on("close", () => releaseConn(res));
 		// 半开连接：客户端进程被杀/断网后 close 可能迟迟不来，error 事件立即清理僵尸
-		res.on("error", () => connections.delete(res));
+		res.on("error", () => releaseConn(res));
 		res.writeHead(200, {
 			"content-type": "text/event-stream",
 			"cache-control": "no-cache",
@@ -3549,10 +3553,7 @@ export function apply(ctx, configInput) {
 				if (!pingDue(res)) continue; // T-370
 				try {
 					res.write(": ping\n\n"); res.dshWroteAt = Date.now();
-					// review：心跳也做背压检查——卡死但不报错的慢客户端靠 5B/25s 永远到不了踢线
-					if (typeof res.writableLength === "number" && res.writableLength > 256 * 1024) {
-						dropConn(res);
-					}
+					pressure.check(res);
 				} catch {
 					dropConn(res); // 心跳写失败 → 僵尸连接立即清理
 				}
@@ -3633,7 +3634,7 @@ export function apply(ctx, configInput) {
 			unsubscribeJobDone?.();
 			pendingFrames.clear();
 			clearInterval(heartbeat);
-			for (const res of connections) res.destroy();
+			for (const res of connections) dropConn(res);
 			connections.clear();
 		};
 	}, "mobile-remote: /m routes and event bridge");
