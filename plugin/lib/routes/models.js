@@ -15,12 +15,13 @@ import { readSettingsSection, readSettingsSectionStrict } from "../host-compat.j
 import { requireGet, requirePost, sendJson } from "../http-util.js";
 import { MAX_IMAGES_HARD } from "../image-limits.js";
 import { projectionOf, rpcError } from "../rpc-adapter.js";
+import { autoAvailable, autoUnavailable, autoChanged, autoIsCurrent, selectPermission, withPermissions } from "../session-permissions.js";
 import { NOT_HANDLED } from "./route-groups.js";
 import { trimTrailingSlashes } from "../trim-slashes.js";
 
 export async function handleModelsRoutes(deps, req, res, url, rest, method, miss) {
 	const {
-		apiRpc, applyPermissionPreset, config, ctx, error, failureDetail, firstAgent, name, readJson,
+		apiRpc, config, ctx, error, failureDetail, firstAgent, name, readJson,
 		readSessionConfig, removeCredential,
 	} = deps;
 	// ── 移动端 v2：目录 / 配置 / 新建会话 / 通知 / 动作 ──
@@ -29,7 +30,7 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 		// 目录缓存（15 秒）：避免每次打开页面都重新探测模型/预设
 		const now = Date.now();
 		if (url.searchParams.get("refresh") !== "1" && deps.catalogCache && now - deps.catalogCache.at < 15000) {
-			sendJson(res, 200, deps.catalogCache.body);
+			sendJson(res, 200, withPermissions(ctx, deps.catalogCache.body));
 			return;
 		}
 		const agents = ctx.get("agents");
@@ -150,17 +151,6 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 		} catch {
 			// 目录不可用时返回空列表，客户端显示"暂无模型"
 		}
-		const permissionPresets = ctx.get("permissionPresets");
-		// v3.1.6(issue #19)：presets 是宿主 TS-private 成员；缺失时退化为"只列内置 read-only"，
-		// 而不是抛 TypeError 让整个目录端点失败（该端点还承载模型目录，不应互相拖累）。
-		const presetSpecs = permissionPresets?.presets;
-		const presetEntries = presetSpecs && typeof presetSpecs === "object"
-			? Object.entries(presetSpecs).map(([id, spec]) => ({ id, name: spec?.name ?? id, description: spec?.description }))
-			: [];
-		const permissionList = [
-			{ id: "read-only", name: "Read Only", description: "只读 · 拒绝一切写入操作" },
-			...presetEntries.filter((entry) => entry.id !== "read-only"),
-		];
 		const agentPresets = [];
 		try {
 			const presets = ctx.get("agentPresets");
@@ -176,7 +166,6 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 			provider: deploymentDefault?.provider,
 			model: deploymentDefault?.model,
 			reasoningEffort: deploymentDefault?.reasoningEffort,
-			permissionPreset: permissionPresets?.defaultSettings?.()?.defaultPreset,
 			agentPreset: ctx.get("agentPresets")?.defaultId,
 		};
 		// v3.0.0 图像链路：图片限额下发（App 端发送前同 PC 端限制提示）
@@ -186,12 +175,11 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 			models,
 			providers,
 			reasoningEfforts: [...reasoningEfforts],
-			permissionPresets: permissionList,
 			agentPresets,
 			defaults,
 			imageLimits,
 		} };
-		sendJson(res, 200, deps.catalogCache.body);
+		sendJson(res, 200, withPermissions(ctx, deps.catalogCache.body));
 		return;
 	}
 
@@ -479,6 +467,7 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 			// 模型选择由 session.selectModel 解析/恢复持久会话；sessions map 只含当前挂载会话。
 			// 权限预设仍依赖本地 Session 对象，不能在缺失时应用。
 			if (!session && (!modelConfigPatch || body.permissionPreset !== undefined)) return error(res, 404, "session-not-found");
+			if (body.permissionPreset === "auto" && !autoAvailable(ctx)) return error(res, 409, "auto-unavailable", autoUnavailable);
 			if (modelConfigPatch) {
 				if (body.resetReasoningEffort !== undefined && body.resetReasoningEffort !== true) return error(res, 400, "bad-request", "invalid resetReasoningEffort");
 				if (body.resetReasoningEffort === true && body.reasoningEffort !== undefined) return error(res, 400, "bad-request", "choose effort or reset, not both");
@@ -509,12 +498,17 @@ export async function handleModelsRoutes(deps, req, res, url, rest, method, miss
 					return error(res, 400, "risk-confirmation-required", "选择完全访问需显式确认风险");
 				}
 				try {
-					applyPermissionPreset(session, body.permissionPreset);
+					const confirmed = await selectPermission(deps, session, body.permissionPreset);
+					if (body.permissionPreset === "auto" && !confirmed) return error(res, 409, "auto-changed", autoChanged);
 				} catch (err) {
-					return error(res, err.status ?? 400, "permission-apply-failed", err.message);
+					const code = err?.code === "auto-unavailable" ? err.code : "permission-apply-failed";
+					return error(res, err?.status ?? 400, code, redactPathText(err?.message ?? String(err)));
 				}
 			}
 			const config = await readSessionConfig(sessionId);
+			if (body.permissionPreset === "auto" && (config?.permissionPreset !== "auto" || !autoIsCurrent(ctx, sessionId))) {
+				return error(res, 409, "auto-changed", autoChanged);
+			}
 			sendJson(res, 200, { ok: true, sessionId, config });
 			return;
 		}
