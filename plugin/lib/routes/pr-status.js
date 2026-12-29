@@ -9,6 +9,7 @@
  */
 import { sendJson } from "../http-util.js";
 import { createPrStatus } from "../pr-status.js";
+import { hasHostCoordinate, localSessionDirectory, workspacePaths } from "../workspace-compat.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 const services = new WeakMap();
@@ -18,12 +19,11 @@ export function prStatusOf(deps) {
 	if (!service) {
 		const get = (name) => { try { return deps.ctx?.get?.(name); } catch { return undefined; } };
 		service = createPrStatus({
-			workspaces: () => { try { return (get("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } },
+			workspaces: () => workspacePaths(get("workspaceRegistry")),
 			sessionCwd: (id) => {
-				try {
-					const cwd = get("sessions")?.get?.(id)?.header?.cwd;
-					return typeof cwd === "string" && cwd ? cwd : null;
-				} catch { return null; }
+				// Only an Agent Hub request may supply a folder when DSH cannot resolve one.
+				if (id.startsWith("acp:")) return null;
+				return localSessionDirectory(deps.ctx, get("sessions")?.get?.(id)) ?? "";
 			},
 		});
 		services.set(deps, service);
@@ -39,6 +39,9 @@ export async function handlePrStatusRoutes(deps, req, res, url, rest, method, mi
 	if (method !== "POST") return deps.error(res, 405, "method-not-allowed");
 	const body = await deps.readJson(req, res);
 	if (body === undefined) return; // readJson answered already
+	if (hasHostCoordinate(url.searchParams) || hasHostCoordinate(body) || (Array.isArray(body?.sessions) && body.sessions.some(hasHostCoordinate))) {
+		return deps.error(res, 400, "unsupported-host");
+	}
 	const service = prStatusOf(deps);
 	const fresh = body?.fresh === true;
 	if (rest === "/pr-status") {

@@ -160,7 +160,7 @@ function isTemp(abs) {
 
 function isSecretPath(p, abs, protectedCheck) {
 	if (SECRET_RE.test(p) && !NOT_SECRET_RE.test(p)) return true;
-	if (!abs || !isAbsolute(abs)) return false;
+	if (!protectedCheck || !abs || !isAbsolute(abs)) return false;
 	try {
 		if (isDeviceOrProcPath(abs)) return false; // /dev/null is not a key; protected-paths refuses /dev for its own reasons
 	} catch {
@@ -332,7 +332,9 @@ export function createApprovalRisk({ maxCalls = 256, classify = classifyApproval
 		if (previews.size > maxCalls) previews.delete(previews.keys().next().value);
 		let risk = null;
 		try {
-			risk = classify({ toolName: name, args, cwd });
+			// Unknown and remote calls still get lexical warnings and a preview.
+			// Never probe a same-named local file, even for an absolute argument.
+			risk = classify({ toolName: name, args, cwd }, cwd ? {} : { protectedCheck: null });
 		} catch {
 			risk = null; // a warning that failed is no warning; the approval itself is unchanged
 		}
@@ -340,14 +342,15 @@ export function createApprovalRisk({ maxCalls = 256, classify = classifyApproval
 		calls.set(callId, risk);
 		if (calls.size > maxCalls) calls.delete(calls.keys().next().value);
 		recent.delete(callId);
-		recent.set(callId, { name, args, cwd });
+		// Even an absolute path in a remote call must never read a local file for its diff.
+		if (cwd) recent.set(callId, { name, args, cwd });
 		if (recent.size > maxExtras) recent.delete(recent.keys().next().value);
 	};
 	const riskOf = (req) => {
 		const id = typeof req?.callId === "string" ? req.callId : "";
 		if (id && calls.has(id)) return calls.get(id);
 		try {
-			return classify({ toolName: req?.toolName, reason: req?.reason });
+			return classify({ toolName: req?.toolName, reason: req?.reason }, { protectedCheck: null });
 		} catch {
 			return null;
 		}

@@ -29,6 +29,7 @@ import { lstat, readdir } from "node:fs/promises";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isProtectedFile, isProtectedPath, protectedFileIds, protectedRoots } from "./protected-paths.js";
+import { localSessionDirectory } from "./workspace-compat.js";
 
 export const MAX_RESULTS = 20;
 export const MAX_QUERY = 300;
@@ -221,7 +222,7 @@ export function keepUnprotected(root, candidates, roots = protectedRoots()) {
  * @returns {Promise<{ items: {path: string, kind: string}[], skipped?: number } | { error: string, status: number }>}
  */
 export async function dshFileMentions(ctx, agent, query, { timeoutMs = 4000, countWaitMs = 300 } = {}) {
-	const cwd = agent?.session?.header?.cwd;
+	const cwd = localSessionDirectory(ctx, agent?.session);
 	if (typeof cwd !== "string" || !isAbsolute(cwd)) return { status: 404, error: "workspace-not-found" };
 	if (isProtectedPath(cwd)) return { status: 403, error: "path-protected" };
 	const q = cleanQuery(query);

@@ -11,7 +11,7 @@
  *     conversation's choice is read without opening it.
  * DSH 0.4 (checked on 0.4.0-rc.1) took the per-conversation choice away: a remote computer belongs to a workspace there
  * (`execHostOption/{connect,createWorkspace,watchHosts,listDirectories}`), and `state`, `setSelection` and
- * `clearSelection` are gone. Reading then answers `available: false`, a change `exec-host-off`.
+ * `clearSelection` are gone. Reading a recorded selection answers `available: false`, a change `exec-host-off`.
  * DSH runs the system `ssh` with the user's own config, keys and agent; this plugin never reads, stores or sends keys,
  * users, ports or proxy settings (D36, D79). Host handles pass only as plain aliases (`isSshAlias`: no wildcard, no
  * shell metacharacter), and nothing here runs a shell. The phone never switches the bundle on.
@@ -42,7 +42,7 @@ const absolutePath = (v) => {
 };
 const selectionOf = (raw) => {
 	const host = raw?.host ?? raw?.id;
-	const cwd = text(raw?.cwd, MAX_PATH);
+	const cwd = absolutePath(raw?.cwd);
 	return isSshAlias(host) && cwd ? { host, cwd } : null;
 };
 const hostsOf = (list) => (Array.isArray(list) ? list : [])
@@ -71,27 +71,34 @@ function failureOf(err) {
 const get = (fn) => {
 	try { return fn(); } catch { return undefined; }
 };
-/** The conversation's recorded choice from the core projection, without opening it (also lib/acp/dsh-source.js, T-356). */
+// 0.4 uses an execution-host policy and remote workspaces. Its gateway no
+// longer changes the host of an open session. null is a confirmed local
+// selection, undefined means that we cannot establish the selection.
+const recorded = (raw) => raw === null ? null : selectionOf(raw) ?? undefined;
+const fromProjection = (p) => p?.error || p?.meta?.workingDirectoryHost?.error ? undefined : recorded(p?.values?.workingDirectoryHost);
 export async function projectedSelectionOf({ sessions, projections, query, queue }, sessionId) {
 	const live = get(() => sessions()?.get(sessionId));
-	if (live) return selectionOf(get(() => projections().snapshot(live, ["workingDirectoryHost"]).values.workingDirectoryHost));
+	if (live) return get(() => {
+		const service = projections();
+		return fromProjection((service.getProjections ?? service.snapshot).call(service, live, ["workingDirectoryHost"]));
+	});
 	const svc = get(query);
-	if (typeof svc?.observeSession !== "function") return null;
+	if (typeof svc?.observeSession !== "function") return undefined;
 	const signal = AbortSignal.timeout(OBSERVE_TIMEOUT_MS);
 	const observe = () => svc.observeSession(sessionId, { projectionMode: "all", signal });
 	const q = queue && get(queue);
 	let lease;
 	try {
 		lease = await (q ? q.run(observe, { signal }) : observe());
-		return selectionOf(lease?.projections?.values?.workingDirectoryHost);
+		return lease?.header?.id === sessionId ? fromProjection(lease.projections) : undefined;
 	} catch {
-		return null;
+		return undefined;
 	} finally {
 		get(() => lease?.[Symbol.dispose]?.());
 	}
 }
 
-export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projections, query, openSession, readJson, queue, writeAllowed, logger }) {
+export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projections, query, openSession, readJson, queue, writeAllowed, logger, workspaceHosts = () => false, localOnly = () => false }) {
 	const fail = (res, err, extra = {}) => {
 		const [status, code, reason] = failureOf(err);
 		if (status >= 502) logger?.debug?.(`mobile-remote: exec-host ${code}: ${err?.code ?? err?.name ?? "failed"}`);
@@ -104,20 +111,31 @@ export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projecti
 
 	async function read(res, sessionId) {
 		try {
+			if (workspaceHosts()) {
+				const selection = await projectedSelection(sessionId);
+				if (selection === undefined) return sendError(res, 503, "exec-host-unavailable");
+				return sendJson(res, 200, { ok: true, sessionId, available: false, open: Boolean(get(() => sessions()?.get(sessionId))), hosts: [], selection });
+			}
 			const state = await apiRpc("execHostOption.state", { sessionId });
-			return sendJson(res, 200, { ok: true, sessionId, available: true, open: true, hosts: hostsOf(state?.hosts), selection: selectionOf(state?.selection) });
+			const selection = recorded(state?.selection);
+			if (selection === undefined) return sendError(res, 503, "exec-host-unavailable");
+			return sendJson(res, 200, { ok: true, sessionId, available: true, open: true, hosts: hostsOf(state?.hosts), selection });
 		} catch (err) {
 			const closed = err?.code === "gateway/lookup-not-found";
 			if (!closed && !isEndpointUnavailable(err)) return fail(res, err);
 			// Closed conversation (or the option is off): the host list from the same service the option reads.
 			const service = closed ? get(toolExecHosts) : undefined;
 			const hosts = typeof service?.hosts === "function" ? hostsOf(get(() => service.hosts())) : [];
-			sendJson(res, 200, { ok: true, sessionId, available: closed && typeof service?.set === "function", open: false, hosts, selection: await projectedSelection(sessionId) });
+			const projected = await projectedSelection(sessionId);
+			const selection = projected === undefined && localOnly() ? null : projected;
+			if (selection === undefined) return sendError(res, 503, "exec-host-unavailable");
+			sendJson(res, 200, { ok: true, sessionId, available: closed && typeof service?.set === "function", open: false, hosts, selection });
 		}
 	}
 
 	async function dirs(res, url) {
 		if (writeAllowed() !== true) return sendError(res, 403, "write-not-allowed", "needs a paired phone");
+		if (workspaceHosts()) return sendError(res, 503, "exec-host-off");
 		const host = url?.searchParams?.get("host") ?? "";
 		const rawPath = url?.searchParams?.get("path");
 		const path = rawPath ? absolutePath(rawPath) : undefined;
@@ -147,6 +165,7 @@ export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projecti
 		if (!local && (!isSshAlias(body?.host) || !cwd)) return sendError(res, 400, "bad-request", "host must be a plain alias or null, cwd an absolute folder");
 		if (body.confirm !== true) return sendError(res, 403, "confirm-required", "the phone asks the user first");
 		if (writeAllowed() !== true) return sendError(res, 403, "write-not-allowed", "needs a paired phone");
+		if (workspaceHosts()) return sendError(res, 503, "exec-host-off");
 		const change = () => (local
 			? apiRpc("execHostOption.clearSelection", { sessionId })
 			: apiRpc("execHostOption.setSelection", { sessionId, handle: body.host, cwd }));
@@ -164,7 +183,9 @@ export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projecti
 		} catch (err) {
 			return fail(res, err);
 		}
-		sendJson(res, 200, { ok: true, selection: local ? null : selectionOf(result) ?? { host: body.host, cwd } });
+		const selection = local ? null : selectionOf(result);
+		if (!local && selection?.host !== body.host) return sendError(res, 409, "exec-host-unconfirmed");
+		sendJson(res, 200, { ok: true, selection });
 	}
 
 	return async function handleExecHost(req, res, rest, method, url) {

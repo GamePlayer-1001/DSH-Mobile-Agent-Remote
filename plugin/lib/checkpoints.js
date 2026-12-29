@@ -242,9 +242,8 @@ export async function prune(root, sessionId, { perSession = MAX_PER_SESSION, ses
  */
 export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(process.env.DSH_MOBILE_CHECKPOINTS ?? ""), now = () => Date.now(), logger = null, limits = {} } = {}) {
 	const cwds = new Map(); // session id -> its folder (memory; the phone sends the folder after a restart)
-	const running = new Set();
+	const running = new Map(); // session id -> active turn, with cwd only while snapshots are eligible
 	const based = new Set(); // sessions whose baseline this process has seen to
-	const baselines = new Map(); // session id -> its baseline still being taken (the turn's own checkpoint waits for it)
 	const queues = new Map(); // repository root -> tail of its snapshot chain
 	const previews = new Map();
 
@@ -273,7 +272,7 @@ export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(pro
 	}
 
 	/** Snapshot of `cwd` as checkpoint `turn` of the session. Resolves to the commit, or null outside a repository. */
-	async function snapshot({ sessionId, cwd, turn, endSeq }) {
+	async function snapshot({ sessionId, cwd, turn, endSeq, shouldCapture = () => true }) {
 		if (!Number.isSafeInteger(turn) || turn < 0) return null;
 		let loc;
 		try {
@@ -282,9 +281,12 @@ export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(pro
 			return null;
 		}
 		return serial(loc.root, async () => {
+			if (!shouldCapture()) return null;
 			const tree = await treeOfWorktree(loc, { temporary: false });
+			if (!shouldCapture()) return null;
 			const meta = { v: 1, session: String(sessionId), turn, at: now(), ...(Number.isSafeInteger(endSeq) ? { endSeq } : {}) };
 			const commit = trimmed(await git(loc.root, ["-c", "commit.gpgSign=false", "commit-tree", "--no-gpg-sign", tree, "-F", "-"], { input: `DSH checkpoint ${turn}\n\n${JSON.stringify(meta)}\n`, extraEnv: IDENTITY }));
+			if (!shouldCapture()) return null;
 			await git(loc.root, ["update-ref", refFor(sessionId, turn), commit]);
 			await prune(loc.root, sessionId, limits).catch(() => {});
 			return commit;
@@ -293,21 +295,30 @@ export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(pro
 
 	/** Turn start: remember the folder; the first turn seen of a session gets its baseline (waited for, at most START_WAIT_MS). */
 	async function turnStart({ sessionId, cwd, turn }) {
-		if (!sessionId || !enabled()) return;
-		running.add(sessionId);
+		if (!sessionId) return;
+		const previous = running.get(sessionId);
+		if (previous && previous.turn === turn) return;
+		if (previous) invalidateTurn(sessionId);
+		const state = { turn, cwd };
+		running.set(sessionId, state);
+		if (!enabled() || typeof cwd !== "string" || !isAbsolute(cwd)) {
+			invalidateTurn(sessionId);
+			return;
+		}
+		if (cwds.get(sessionId) !== cwd) based.delete(sessionId);
 		remember(sessionId, cwd);
 		if (based.has(sessionId) || !Number.isSafeInteger(turn) || turn < 1) return;
 		based.add(sessionId);
 		if (based.size > MAX_KNOWN_SESSIONS) based.delete(based.values().next().value);
+		const shouldCapture = () => state.cwd === cwd;
 		const work = (async () => {
 			const loc = await locate(cwd).catch(() => null);
-			if (!loc) return;
+			if (!loc || !shouldCapture()) return;
 			const have = await refsOf(loc.root, sessionId).catch(() => []);
-			if (have.some((r) => r.turn === turn - 1)) return;
-			await snapshot({ sessionId, cwd, turn: turn - 1 });
-		})().catch((err) => logger?.warn?.(`mobile-remote: checkpoint baseline failed: ${err?.code ?? err?.name ?? "error"}`))
-			.finally(() => baselines.delete(sessionId));
-		baselines.set(sessionId, work);
+			if (!shouldCapture() || have.some((r) => r.turn === turn - 1)) return;
+			await snapshot({ sessionId, cwd, turn: turn - 1, shouldCapture });
+		})().catch((err) => logger?.warn?.(`mobile-remote: checkpoint baseline failed: ${err?.code ?? err?.name ?? "error"}`));
+		state.baseline = work;
 		let timer;
 		await Promise.race([work, new Promise((r) => { timer = setTimeout(r, START_WAIT_MS); timer.unref?.(); })]);
 		clearTimeout(timer);
@@ -315,12 +326,12 @@ export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(pro
 
 	/** Turn end: the checkpoint of this turn (not waited for by the turn). `endSeq`: the DSH event that ended it. */
 	function turnEnd({ sessionId, turn, cwd, endSeq }) {
+		const state = running.get(sessionId);
+		if (!state || state.turn !== turn) return Promise.resolve(null);
+		if (!state.cwd || state.cwd !== cwd) invalidateTurn(sessionId);
 		running.delete(sessionId);
-		if (!sessionId || !enabled()) return Promise.resolve(null);
-		remember(sessionId, cwd ?? cwds.get(sessionId));
-		const folder = cwds.get(sessionId);
-		if (!folder) return Promise.resolve(null);
-		return Promise.resolve(baselines.get(sessionId)).then(() => snapshot({ sessionId, cwd: folder, turn, endSeq })).catch((err) => {
+		if (!state.cwd || !enabled()) return Promise.resolve(null);
+		return Promise.resolve(state.baseline).then(() => snapshot({ sessionId, cwd: state.cwd, turn, endSeq })).catch((err) => {
 			logger?.warn?.(`mobile-remote: checkpoint failed: ${err?.code ?? err?.name ?? "error"}`);
 			return null;
 		});
@@ -437,26 +448,29 @@ export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(pro
 	 * `POST /git/checkpoints/restore {sessionId, previewId, confirm: true, newSession: true}`. The checks that refuse
 	 * come first, before any file is touched (see the file header).
 	 */
-	async function restore({ sessionId, cwd, previewId, confirm, newSession }) {
+	async function restore({ sessionId, cwd, previewId, confirm, newSession, isSessionRunning }) {
+		const isBusy = () => running.has(sessionId) || isSessionRunning?.() === true;
+		if (confirm === true && isBusy()) throw fail(409, "turn-running");
 		const p = typeof previewId === "string" ? previews.get(previewId) : undefined;
 		if (!p || p.sessionId !== sessionId) throw fail(404, "checkpoint-preview-not-found");
 		if (p.undo !== true && !conversationRollback(sessionId) && newSession !== true) throw fail(409, "conversation-rollback-unsupported");
 		previews.delete(previewId); // one time
 		if (p.expiresAt <= now()) throw fail(410, "checkpoint-preview-expired");
 		if (confirm !== true) return { restored: false };
-		if (running.has(sessionId)) throw fail(409, "turn-running");
 		const loc = await locate(cwd);
 		if (loc.root !== p.root) throw fail(403, "repository-not-authorized");
 		return serial(loc.root, async () => {
-			if (running.has(sessionId)) throw fail(409, "turn-running");
+			if (isBusy()) throw fail(409, "turn-running");
 			// The files as they are become the undo checkpoint (in the repository's objects), and must still be what the
 			// phone was shown.
 			const now_ = await treeOfWorktree(loc, { temporary: false });
+			if (isBusy()) throw fail(409, "turn-running");
 			if (now_ !== p.current) throw fail(409, "checkpoint-stale");
 			const undoCommit = trimmed(await git(loc.root, ["-c", "commit.gpgSign=false", "commit-tree", "--no-gpg-sign", now_, "-F", "-"], { input: `DSH checkpoint undo\n\n${JSON.stringify({ v: 1, session: String(sessionId), undo: true, at: now() })}\n`, extraEnv: IDENTITY }));
-			await git(loc.root, ["update-ref", refFor(sessionId, "undo"), undoCommit]);
 			const files = parseRaw(await git(loc.root, ["diff-tree", "-r", "-z", "--raw", "--no-renames", now_, p.oid], { limit: LIST_LIMIT }))
 				.filter((f) => !leftOut(loc.root, f.path) && f.mode !== "160000");
+			if (isBusy()) throw fail(409, "turn-running");
+			await git(loc.root, ["update-ref", refFor(sessionId, "undo"), undoCommit]);
 			let removed = 0;
 			let written = 0;
 			// Removals first (deepest first), so a file can take the place of a folder that goes.
@@ -476,7 +490,17 @@ export function createCheckpoints({ enabled = () => !/^(off|0|false)$/i.test(pro
 		return Number.isSafeInteger(p.endSeq) ? { kind: "fork", sourceSessionId: sessionId, atSeq: p.endSeq } : { kind: "new", sourceSessionId: sessionId };
 	}
 
-	return { turnStart, turnEnd, snapshot, list, preview, restore, cwdOf, isRunning: (id) => running.has(id), _previews: previews };
+	function invalidateTurn(id) {
+		const state = running.get(id);
+		if (state) state.cwd = undefined;
+		based.delete(id);
+		cwds.delete(id);
+	}
+	function forgetSession(id) {
+		invalidateTurn(id);
+		running.delete(id);
+	}
+	return { turnStart, turnEnd, invalidateTurn, forgetSession, snapshot, list, preview, restore, cwdOf, isRunning: (id) => running.has(id), _previews: previews };
 }
 
 /** The plugin's one instance: fed by the DSH and Agent Hub turn hooks, read by the Git routes (lib/routes/git.js). */
