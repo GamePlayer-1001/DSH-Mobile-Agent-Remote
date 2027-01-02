@@ -69,6 +69,8 @@ export const RPC_PAYLOAD_ADAPTER = {
 	"execHostOption.listDirectories": (p) => p,
 	"execHostOption.setSelection": (p) => p,
 	"execHostOption.clearSelection": (p) => p,
+	// T-423 (DSH 0.4): `createWorkspace(handle, cwd)`; `watchHosts` and `connect(handle)` are streams (hostGateway.stream).
+	"execHostOption.createWorkspace": (p) => p,
 };
 /**
  * Gateway error codes that mean "this host has no such endpoint" (as opposed to a failed call):

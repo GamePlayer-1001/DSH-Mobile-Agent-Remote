@@ -3,7 +3,10 @@
  * lib/host-plugins.js refusing installs, under the same rules as this plugin's own update from the phone (T-189,
  * lib/plugin-update.js).
  *
- * Host services (DSH 0.3; absent on 0.2, where the phone hides the market):
+ * Host services (0.2.2-rc.5 and later; a host without them gets no market on the phone). DSH 0.2.1-rc.2 has a
+ * market service without `readEntryDetail` and a manager whose installBundle has no `expected` check (checked
+ * 2026-12-28): an install could not be held to the package the person confirmed, so the phone hides the market there
+ * too (`market: false`, 503 plugin-market-unavailable).
  *   ctx.pluginMarket   listIndexes() → [{ url, title?, error? }]; search(url, { text, category, sort, offset, limit })
  *                      → { title, metadata: { categories }, entries, total, nextOffset, fetchedAt }; entry(url, name);
  *                      readEntryDetail(url, name, version, language) → { status: 'found', markdown } | { status: 'none' }

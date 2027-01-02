@@ -181,6 +181,74 @@ export function isProtectedPath(target, roots = protectedRoots()) {
 }
 
 /**
+ * `isProtectedPath` for many files at once (a checkpoint looks at every file of a repository, each turn). Same verdict,
+ * but the roots are resolved once and every folder is resolved and walked once: a plain file's real path is its real
+ * folder plus its name, so only the file's own name and identity are left to check. Links, missing files and anything
+ * unusual take the full check. Meant for one batch: folders are not looked at again, so make a new one per batch.
+ */
+export function createProtectedPathChecker(roots = protectedRoots()) {
+	const ids = rootIds(roots);
+	const deviceIds = new Set();
+	for (const d of DEVICE_ROOTS) {
+		try {
+			deviceIds.add(idOf(statSync(d)));
+		} catch {
+			/* no /proc on macOS */
+		}
+	}
+	const normRoots = roots.map((root) => norm(root));
+	const underRoot = (real) => {
+		const r = norm(real);
+		return normRoots.some((root) => r === root || r.startsWith(root.endsWith(sep) ? root : `${root}${sep}`));
+	};
+	/** Real path of a folder and whether it, or a folder above it, is a device or protected folder (by identity). */
+	const folders = new Map();
+	const walked = new Map(); // real folder -> some folder from it up is protected or a device folder
+	const walk = (real) => {
+		const known = walked.get(real);
+		if (known !== undefined) return known;
+		let hit = false;
+		try {
+			const id = idOf(statSync(real));
+			hit = ids.has(id) || deviceIds.has(id);
+		} catch {
+			/* not there (yet): look at its parent */
+		}
+		const parent = dirname(real);
+		if (!hit && parent !== real) hit = walk(parent);
+		walked.set(real, hit);
+		return hit;
+	};
+	const folder = (dir) => {
+		let f = folders.get(dir);
+		if (f) return f;
+		const real = realPathOf(dir); // throws path-unresolvable: the caller falls back to the full check
+		f = { real, hit: underDevice(real) || underRoot(real) || lexicallyUnderSecretRoot(real, roots) || walk(real) };
+		folders.set(dir, f);
+		return f;
+	};
+	return (target) => {
+		const full = resolve(target);
+		if (underDevice(full)) return true;
+		let st;
+		let dir;
+		try {
+			st = lstatSync(full);
+			if (st.isSymbolicLink() || !(st.isFile() || st.isDirectory())) return isProtectedPath(target, roots);
+			dir = folder(dirname(full));
+		} catch {
+			return isProtectedPath(target, roots);
+		}
+		if (dir.hit) return true;
+		const real = join(dir.real, basename(full));
+		if (underDevice(real)) return true;
+		const id = idOf(st);
+		if (ids.has(id) || deviceIds.has(id)) return true;
+		return hasSecretName(target, real) || lexicallyUnderSecretRoot(target, roots) || lexicallyUnderSecretRoot(real, roots) || underRoot(real);
+	};
+}
+
+/**
  * `(dev, ino)` of the protected files: everything in the plugin's state folder (a handful of
  * files, walked a few levels deep) and the top level of the DSH home, where DSH keeps its keys
  * (`.credentials.yaml`, `.env`). Session logs deeper in the DSH home are not keys and are not

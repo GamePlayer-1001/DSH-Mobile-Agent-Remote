@@ -11,13 +11,16 @@
  *     conversation's choice is read without opening it.
  * DSH 0.4 (checked on 0.4.0-rc.1) took the per-conversation choice away: a remote computer belongs to a workspace there
  * (`execHostOption/{connect,createWorkspace,watchHosts,listDirectories}`), and `state`, `setSelection` and
- * `clearSelection` are gone. Reading then answers `available: false`, a change `exec-host-off`.
+ * `clearSelection` are gone. A change then answers `exec-host-off`; reading answers `available: false, fixed: true`
+ * with the hosts and the conversation's host and folder when its bundle is on (T-423, lib/host-exec-workspaces.js,
+ * which also serves `/exec-host/workspaces` and `/exec-host/connect`).
  * DSH runs the system `ssh` with the user's own config, keys and agent; this plugin never reads, stores or sends keys,
  * users, ports or proxy settings (D36, D79). Host handles pass only as plain aliases (`isSshAlias`: no wildcard, no
  * shell metacharacter), and nothing here runs a shell. The phone never switches the bundle on.
  *
  * Routes (under /api):
- *   GET  /exec-host?sessionId=        → { ok, sessionId, available, open, hosts: [{handle, displayName}], selection: {host, cwd} | null }
+ *   GET  /exec-host?sessionId=        → { ok, sessionId, available, open, fixed?, hosts: [{handle, displayName}], selection: {host, cwd} | null }
+ *        `fixed` (0.4): the conversation runs where its workspace is and cannot move.
  *   GET  /exec-host/dirs?host=&path=  → { ok, host, path, home, crumbs: [{name, path}], directories: [{name, path, hidden}], truncated }
  *   POST /exec-host/select { sessionId, host: alias | null, cwd?, confirm: true } → { ok, selection }
  *   Errors: 403 confirm-required / write-not-allowed; 404 session-not-found / exec-host-unknown /
@@ -25,6 +28,7 @@
  *   A reason word is also the `detail`; nothing of the host's own message is sent.
  */
 import { sendError, sendJson } from "./http-util.js";
+import { createExecWorkspaces } from "./host-exec-workspaces.js";
 import { isEndpointUnavailable } from "./rpc-adapter.js";
 import { isSshAlias } from "./ssh-hosts.js";
 
@@ -91,7 +95,17 @@ export async function projectedSelectionOf({ sessions, projections, query, queue
 	}
 }
 
-export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projections, query, openSession, readJson, queue, writeAllowed, logger }) {
+export function createExecHostRoutes({ apiRpc, apiStream, execHostOption, workspaceRegistry, toolExecHosts, sessions, projections, query, openSession, readJson, queue, writeAllowed, logger }) {
+	// T-423: DSH 0.4's workspaces on other computers.
+	const workspaces = createExecWorkspaces({
+		service: execHostOption ?? (() => undefined),
+		apiRpc,
+		apiStream: apiStream ?? (async () => { throw Object.assign(new Error("no stream"), { code: "gateway/invocation-unavailable" }); }),
+		workspaces: workspaceRegistry ?? (() => undefined),
+		readJson,
+		writeAllowed,
+		logger,
+	});
 	const fail = (res, err, extra = {}) => {
 		const [status, code, reason] = failureOf(err);
 		if (status >= 502) logger?.debug?.(`mobile-remote: exec-host ${code}: ${err?.code ?? err?.name ?? "failed"}`);
@@ -109,6 +123,14 @@ export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projecti
 		} catch (err) {
 			const closed = err?.code === "gateway/lookup-not-found";
 			if (!closed && !isEndpointUnavailable(err)) return fail(res, err);
+			// DSH 0.4: where the conversation's workspace is; read-only (a conversation cannot change host there).
+			if (!closed && workspaces.hasModel()) {
+				const live = get(() => sessions()?.get(sessionId));
+				const cwd = get(() => live?.header?.cwd);
+				const found = await workspaces.forSession(typeof cwd === "string" ? cwd : null);
+				const selection = (await projectedSelection(sessionId)) ?? found?.selection ?? null;
+				return sendJson(res, 200, { ok: true, sessionId, available: false, open: Boolean(live), fixed: true, hosts: hostsOf(found?.hosts), selection });
+			}
 			// Closed conversation (or the option is off): the host list from the same service the option reads.
 			const service = closed ? get(toolExecHosts) : undefined;
 			const hosts = typeof service?.hosts === "function" ? hostsOf(get(() => service.hosts())) : [];
@@ -126,6 +148,7 @@ export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projecti
 			const l = await apiRpc("execHostOption.listDirectories", path === undefined ? { handle: host } : { handle: host, path });
 			const at = absolutePath(l?.path);
 			if (!at) return sendError(res, 502, "exec-host-failed");
+			workspaces.noteHome(host, l?.home);
 			sendJson(res, 200, {
 				ok: true, host, path: at, home: absolutePath(l?.home) ?? at,
 				crumbs: dirsOf(l?.crumbs, 64).map(({ name, path: p }) => ({ name, path: p })),
@@ -168,6 +191,7 @@ export function createExecHostRoutes({ apiRpc, toolExecHosts, sessions, projecti
 	}
 
 	return async function handleExecHost(req, res, rest, method, url) {
+		if (await workspaces.handle(req, res, rest, method, url)) return true;
 		if (rest === "/exec-host" || rest === "/exec-host/dirs") {
 			if (method !== "GET" && method !== "HEAD") { sendError(res, 405, "method-not-allowed"); return true; }
 			if (rest === "/exec-host/dirs") { await dirs(res, url); return true; }

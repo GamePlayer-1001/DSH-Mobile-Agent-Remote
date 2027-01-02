@@ -18,6 +18,7 @@ import { buildRotation } from "../session-rotation.js";
 import { NOT_HANDLED } from "./route-groups.js";
 import { replyVersionsOf } from "./reply-versions.js"; // T-195
 import { markPhoneSession } from "../card-note.js"; // T-342
+import { workspaceDirectory, workspaceForNewSession } from "../workspace-dirs.js";
 
 /**
  * The session POST /sessions makes: folder, workspace, preset, model. T-337 (lib/routes/session-import.js) passes
@@ -31,14 +32,19 @@ export async function createSession(deps, res, body, { seed } = {}) {
 	// 工作目录：对齐 PC 端 session.create 优先级
 	// 请求参数 cwd → 当前 workspace 根 → 活跃会话工作目录 → 进程目录
 	let cwd;
+	let workspaceId = body.workspaceId; // DSH 0.4: names one of several workspaces in a folder
 	try {
 		// v3.1.1(issue #5)：cwd 同样归一化——旧版 App 在 WSL 上把工作区路径拼成 `\home\user`，
 		// 直接进 agents.create 会在 Linux 上取到不存在的目录（建会话失败或 cwd 变脏）。
 		if (typeof body.cwd === "string" && body.cwd !== "") cwd = normalizeServerPath(body.cwd);
-		if (!cwd) {
+		if (!cwd && workspaceId === undefined) {
 			const registry = ctx.get("workspaceRegistry");
 			const workspaces = registry?.list?.();
-			if (workspaces && workspaces.length > 0) cwd = workspaces[0].path;
+			if (workspaces && workspaces.length > 0) {
+				cwd = workspaceDirectory(registry, workspaces[0]);
+				// The first workspace itself, not whichever workspace comes first in its folder.
+				if (cwd && workspaces[0].defaultEnvironmentId !== undefined && typeof workspaces[0].id === "string") workspaceId = workspaces[0].id;
+			}
 		}
 		if (!cwd) {
 			for (const agent of agents.list()) {
@@ -97,26 +103,26 @@ export async function createSession(deps, res, body, { seed } = {}) {
 	// 该会话就成了"孤儿"：本次 attach 静默失败，下次 dsh 启动 bootstrap 再 attach 会抛错
 	// → 整个进程 fatal load failure（实测可让 web/SSH/IM 全部入口一起下线，反代侧 502）。
 	// 因此：已注册则复用，未注册则注册成新工作区，并把 cwd 归一为工作区规范路径。
+	// DSH 0.4 (PR #17 port): several workspaces may share a folder; then the phone names one by `workspaceId`
+	// (lib/workspace-dirs.js), and the session starts in that workspace's own folder.
 	let sessionWorkspace = null;
 	const workspaceRegistry = ctx.get("workspaceRegistry");
-	if (workspaceRegistry && cwd) {
-		let exact = null;
+	if (workspaceRegistry && (cwd || workspaceId !== undefined)) {
+		let found;
 		try {
-			exact = (await workspaceRegistry.resolveByPath?.(cwd)) ?? null;
-		} catch {
-			exact = null; // 路径不可解析（不存在/非目录）→ 交给下面的 create 给出明确错误
-		}
-		if (!exact && typeof workspaceRegistry.create === "function") {
-			try {
-				exact = await workspaceRegistry.create(cwd);
-			} catch {
-				return error(res, 400, "cwd-not-a-directory", `工作目录不可用：${cwd}`);
+			// With an id, a folder is checked against it only when the phone sent one.
+			found = await workspaceForNewSession(workspaceRegistry, { workspaceId, cwd: workspaceId === undefined || (typeof body.cwd === "string" && body.cwd !== "") ? cwd : undefined, canChoose: body.workspaceChoice === true });
+		} catch (err) {
+			if (!err?.status) return error(res, 400, "cwd-not-a-directory", `工作目录不可用：${cwd}`);
+			if (err.code === "workspace-ambiguous") {
+				return sendJson(res, 409, { error: err.code, detail: "several workspaces start in this folder; name one by workspaceId", workspaces: err.workspaces });
 			}
+			return error(res, err.status, err.code, err.code === "cwd-not-a-directory" ? `工作目录不可用：${cwd}` : undefined);
 		}
-		if (exact?.path) {
+		if (found.workspace) {
 			// realpath 归一后的工作区路径才是 attach 能匹配的 cwd（符号链接/大小写差异会再次失配）
-			sessionWorkspace = exact;
-			cwd = exact.path;
+			sessionWorkspace = found.workspace;
+			cwd = found.cwd;
 		} else if (typeof workspaceRegistry.create !== "function") {
 			// 旧宿主未暴露 create：保留原「逐级向上找最近已注册工作区」的尽力而为路径
 			// （不改写 cwd，attach 仍可能被内核拒绝，但至少不阻断建会话）
@@ -174,7 +180,7 @@ export async function createSession(deps, res, body, { seed } = {}) {
 			try {
 				await sessionWorkspace.attachSession(sessionId);
 			} catch (err) {
-				ctx.logger.warn?.(`mobile-remote: 会话 ${sessionId} 未能附着到工作区 ${sessionWorkspace.path}：${err?.message ?? err}`);
+				ctx.logger.warn?.(`mobile-remote: 会话 ${sessionId} 未能附着到工作区 ${sessionWorkspace.id ?? sessionWorkspace.path}：${err?.message ?? err}`);
 			}
 		}
 		markPhoneSession(sessionId); // T-342: its turns get the card-format note (lib/card-note.js)

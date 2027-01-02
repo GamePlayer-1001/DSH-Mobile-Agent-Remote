@@ -3,6 +3,7 @@ import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { realpath } from "node:fs/promises";
 import { createBundledGitReadProvider } from "./git-read-bundled-provider.js";
 import { isProtectedPath } from "./protected-paths.js";
+import { workspacePaths } from "./workspace-dirs.js";
 
 const MAX_GRAPH_TIPS = 5;
 /** T-221 (5): the most status rows one snapshot keeps (the phone pages through them). */
@@ -35,8 +36,7 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 		if (typeof cwd !== "string" || !cwd) throw failure("repository-not-authorized", 403);
 		try {
 			const canonicalCwd = await realpath(cwd);
-			const workspacePaths = get("workspaceRegistry")?.list?.()?.map((entry) => entry?.path) ?? [];
-			const workspaces = await Promise.all(workspacePaths.filter((path) => typeof path === "string").map((path) => realpath(path).catch(() => null)));
+			const workspaces = await Promise.all(workspacePaths(get("workspaceRegistry")).map((path) => realpath(path).catch(() => null)));
 			if (!workspaces.some((path) => path && inside(canonicalCwd, path))) throw failure("repository-not-authorized", 403);
 			const root = await realpath(await provider.repositoryRoot(canonicalCwd));
 			if (!inside(canonicalCwd, root) || !workspaces.some((path) => path && inside(root, path))) throw failure("repository-not-authorized", 403);
@@ -351,7 +351,14 @@ export function createGitReadService(ctx, { bundledProvider, now = () => Date.no
 				if (typeof unsubscribeProvider !== "function") unsubscribeProvider = null;
 			}
 			// Ref polling is server-side; worktree polling stays scoped to an open mobile page.
-			pollTimer = setInterval(() => { void service._pollOnce(); }, pollIntervalMs);
+			// User report 2026-12-29: with many sessions one pass (two git runs per bound repository) can outlast the
+			// interval; passes then piled up. A tick while the last pass still runs is skipped.
+			let polling = false;
+			pollTimer = setInterval(() => {
+				if (polling) return;
+				polling = true;
+				void Promise.resolve().then(() => service._pollOnce()).finally(() => { polling = false; });
+			}, pollIntervalMs);
 			pollTimer.unref?.();
 		},
 		stop() {

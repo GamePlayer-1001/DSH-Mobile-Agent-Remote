@@ -52,8 +52,12 @@ export function isMainRelay(url) {
  * host. Returns the URL in lower case, or null. A PC dials nothing else on a relay's word.
  */
 export function ourNodeUrl(url) {
-	const u = String(url ?? "").trim().toLowerCase().replace(/\/+$/, "");
-	return /^wss:\/\/[a-z0-9-]+\.dsh\.claud\.ing$/.test(u) ? u : null;
+	// The value arrives in a relay's message. A real one is short; a long one is refused before any pattern runs on it
+	// (trimming the trailing slashes of a megabyte of them would take the process minutes: CodeQL js/polynomial-redos).
+	if (typeof url !== "string" || url.length > 256) return null;
+	const u = url.trim().toLowerCase();
+	const m = /^(wss:\/\/[a-z0-9-]+\.dsh\.claud\.ing)\/{0,8}$/.exec(u);
+	return m ? m[1] : null;
 }
 
 /**

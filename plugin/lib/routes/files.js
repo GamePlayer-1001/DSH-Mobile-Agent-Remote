@@ -17,6 +17,7 @@ import { DIGEST_HEADER, fileSha256 } from "../file-digest.js";
 import { handleResumableUpload } from "../resumable-upload.js";
 import { dshFileMentions } from "../file-mentions.js";
 import { searchCode, searchParamsOf } from "../code-search.js";
+import { workspaceDirectory } from "../workspace-dirs.js";
 
 /** Replace a file's content through an already-checked descriptor (legacy upload). */
 function writeFdFully(fd, buf) {
@@ -173,7 +174,7 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 			// sessionIds = 内核工作区成员关系（与 PC 端分组一致；会话列表据此过滤）
 			workspaces: workspaces.map((w) => ({
 				id: w.id,
-				path: w.path,
+				path: workspaceDirectory(registry, w) ?? null, // DSH 0.4: its default environment's main directory
 				title: w.title,
 				sessionIds: [...(w.sessionIds ?? [])],
 			})),
@@ -328,7 +329,7 @@ export async function handleFilesRoutes(deps, req, res, url, rest, method, miss)
 			if (typeof dir !== "string" || dir === "") return error(res, 404, "workspace-not-found", "会话没有可用工作区");
 		} else {
 			const registry = ctx.get("workspaceRegistry");
-			dir = registry?.list?.()?.[0]?.path;
+			dir = workspaceDirectory(registry, registry?.list?.()?.[0]);
 		}
 		if (typeof dir !== "string" || dir === "") return error(res, 503, "no-workspace", "无法确定目标目录（无工作区）");
 		const target = join(resolve(normalizeServerPath(dir)), name);

@@ -64,7 +64,7 @@ import { computerMayAsk } from "./peer/computer-access.js";
 import { kindLabelOf, notifyBody, notifyHeadline, parseHm, shouldSuppressForQuietHours } from "./notify-copy.js"; import { pushCopy } from "./push-copy.js";
 import { askDetail, createApprovalRisk } from "./approval-risk.js"; // T-132
 import { compareSessionsForList, latestMessageTimeOf, planMessageTimePrune } from "./session-list.js";
-import { STREAM_CURSOR_HEADER, createStreamLog } from "./event-stream-log.js"; import { pingDue, quietAllows, wantsQuiet } from "./quiet-stream.js"; // T-225
+import { STREAM_CURSOR_HEADER, createStreamLog } from "./event-stream-log.js"; import { SSE_BRIDGE_IDLE_MS, pingDue, quietAllows, wantsQuiet } from "./quiet-stream.js"; // T-225
 import { createFirstLines } from "./session-first-line.js"; // T-386
 import { EVENT_TIMELINE_CAPABILITIES, blocksToText, detailEventFor, isDetailVisibleType, isLiveTimelineRecord, isTimelineRecord, isVisibleConversationMessage, markWristMessage, stripConversationReferences, summarizeEvent } from "./timeline.js";
 import { SEEDED_PREFIX_ERROR_MESSAGE, classifyTurnOutlineReadError, createTurnOutlineQueue, raceWithDeadline, turnOutlineCapabilityOf, turnOutlineStateOf } from "./turn-outline.js";
@@ -94,6 +94,7 @@ import { handleReplyVersionsRoutes } from "./routes/reply-versions.js"; import {
 import { handlePrStatusRoutes } from "./routes/pr-status.js"; import { handleMcpRoutes } from "./routes/mcp.js"; import { handleAutostartRoutes } from "./routes/autostart.js"; // T-191, T-222, T-205
 import { handleTransferRoutes, handleTransferWire } from "./routes/transfer.js"; // T-245
 import { handleDevPreviewRoutes } from "./routes/dev-preview.js"; // T-242
+import { workspacePaths } from "./workspace-dirs.js";
 import { handleWorkspaceTrustRoutes } from "./routes/workspace-trust.js"; import { handleDevicesRoutes } from "./routes/devices.js"; // T-220, T-334
 export { codexProxyUrl } from "./account-usage-query.js";
 export { classifyFetchFailure, normalizeServerPath, orderQrAddresses, pruneReceiptMap, receiptExpired, redactPathText, requestAbort, requestHeaderText, safeFailureReason, validateQuestionAnswers } from "./api-helpers.js";
@@ -1655,7 +1656,7 @@ export function apply(ctx, configInput) {
 	});
 	void notifyPhone.start().catch((err) => logger.warn(`mobile-remote: push-to-phone address not opened (${err?.code ?? err})`));
 	ctx.effect(() => () => void notifyPhone.close());
-	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); const screenControl = createScreenControl({ ctx, pcName: config.relay?.name, deviceKind: (req) => { const id = relayPeerOf(req); return id === null ? "phone" : (relay?.devices?.kindOf?.(id) ?? "nobody"); } }); /* audit F6: paired phones only */ const optionalFeatures = () => [...phoneActions.features(), ...screenControl.features()]; const turnResults = createTurnTracker({ broadcast: (frame) => { if (!agentHub.broadcastTurnResult?.(frame)) broadcast(frame); }, enabled: () => config.turnResult?.enabled !== false, active: () => connections.size > 0 || phonePush.active, workspaces: () => { try { return (ctx.get("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } }, logger }); const askRisk = createApprovalRisk(); const onTurnEvent = dshEventAdapter(turnResults, { blocksToText, onToolCall: askRisk.noteCall }); if (config.turnResult?.enabled !== false) { const off = registerFeature("turn-result"); ctx.effect(() => off); } { const off = registerSessionFolders(config); ctx.effect(() => off); } /* T-192 */ // T-52: tools from this PC to the phone's Toolbox tab; T-99: screen control, only for a phone that announced `x-dsh-screen-control` (the site APK); T-104: the result card
+	const toolbox = createToolbox({ ctx, broadcast, pcName: config.relay?.name }); const screenControl = createScreenControl({ ctx, pcName: config.relay?.name, deviceKind: (req) => { const id = relayPeerOf(req); return id === null ? "phone" : (relay?.devices?.kindOf?.(id) ?? "nobody"); } }); /* audit F6: paired phones only */ const optionalFeatures = () => [...phoneActions.features(), ...screenControl.features()]; const turnResults = createTurnTracker({ broadcast: (frame) => { if (!agentHub.broadcastTurnResult?.(frame)) broadcast(frame); }, enabled: () => config.turnResult?.enabled !== false, active: () => connections.size > 0 || phonePush.active, workspaces: () => { try { return workspacePaths(ctx.get("workspaceRegistry")); } catch { return []; } }, logger }); const askRisk = createApprovalRisk(); const onTurnEvent = dshEventAdapter(turnResults, { blocksToText, onToolCall: askRisk.noteCall }); if (config.turnResult?.enabled !== false) { const off = registerFeature("turn-result"); ctx.effect(() => off); } { const off = registerSessionFolders(config); ctx.effect(() => off); } /* T-192 */ // T-52: tools from this PC to the phone's Toolbox tab; T-99: screen control, only for a phone that announced `x-dsh-screen-control` (the site APK); T-104: the result card
 	const agentHub = createAgentHub({ ctx, config, logger, usageHistory, readJson, error, connections, relayPeerOf, relay: () => relay, dshDefaults: async () => (await apiRpc("session.models", {}))?.default, turnResults, onDiscussionEvent: (n) => { void pushSend(n.kind, n.sessionId, n.title, "").catch(() => {}); }, onAsk: (a) => notifyAskDeferred(a.sessionId, a.isPending, () => a.kind === "approval" ? notifyNeedsAnswer(a.sessionId, askDetail(a.toolName), a.allowFromPush === false ? undefined : { type: "approval", id: a.id, risk: a.risk, plan: a.plan, text: a.preview }, a.title || a.agent, a.allowFromPush === false ? a.id : undefined, { agent: a.agent, toolName: a.toolName, hasOptions: a.hasOptions, delegation: a.delegation }) : notifyNeedsAnswer(a.sessionId, "agent 正在等待你的回答", undefined, a.title || a.agent)), onSettled: (a) => void phonePush.resolved(a.id), onTurnEvent: (s, e) => interrupted.onHubEvent(s, e), onUsageLimit: (l) => quota.noteLimit(l), launchEnv: quota.launchEnv, dshReads: () => ({ eventsOf, loadDormantSession }), streamLog, notifyPhone, phoneParts: [phoneActions, screenControl] }); ctx.effect(() => () => agentHub.dispose()); hubForKeepAwake = agentHub; // R5: off unless agentHub.enabled
 	// ── v2.7 任务（jobs）视图：与 PC 端 GUI 同源（apiproxy 模式）──
 	// 内核任务注册表（ctx.jobs）按会话（agent）隔离；任务视图随 session/jobs 帧下发。
@@ -3299,15 +3300,12 @@ export function apply(ctx, configInput) {
 							return;
 						}
 						// 上游 15s 无响应（含慢 body）→ 断开，防 LAN 未鉴权请求挂起耗尽 socket。
-						// **SSE 长连例外（v3.0.0 收窄）**：插件心跳 25s 间隔 > 15s 空闲会被误杀
-						// （手机端表现为每条长连 15 秒即断、重连风暴）——events 路径超时放大到 60s：
-						// 心跳/帧流每 25s 必然有一次 socket 活动，60s 不会被误杀；
-						// 也不像"完全不设超时"那样让静默死链的上游 socket 成为僵尸（无回收、占满配额）。
+						// SSE 长连例外：见 SSE_BRIDGE_IDLE_MS（quiet-stream.js），不留僵尸上游，也不误杀安静的长连。
 						// v3.0.0(图像链路)：普通请求 15s→180s——手机上传 20MB 级 base64 图片经桥转发
 						// 超过 15s 空闲即被销毁("Connection reset by peer"/"upstream webserver unreachable"),
 						// 180s 覆盖大 body 上传+内核处理时延,僵尸防护由桥层 headersTimeout 15s 兜底。
 						const isSse = pathname === `${basePath}/api/events`;
-						upstream.setTimeout(isSse ? 60_000 : 180_000, () => upstream.destroy());
+						upstream.setTimeout(isSse ? SSE_BRIDGE_IDLE_MS : 180_000, () => upstream.destroy());
 						guardRes(res);
 						res.on("close", () => upstream.destroy());
 						upstream.on("response", (upRes) => {

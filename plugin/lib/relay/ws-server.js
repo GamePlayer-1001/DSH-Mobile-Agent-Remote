@@ -48,6 +48,9 @@ export function acceptWebSocket(req, socket, head, { maxPayload = 1 << 20 } = {}
 	const accept = createHash("sha1").update(key + GUID).digest("base64");
 	socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
 	socket.setNoDelay?.(true);
+	// User report 2026-12-29: a phone that leaves the Wi-Fi sends nothing, and the link stayed open (and counted) for
+	// as long as TCP took to notice. Keepalive lets the system notice a dead peer while the link is quiet.
+	socket.setKeepAlive?.(true, 15_000);
 	return new ServerWebSocket(socket, head, maxPayload);
 }
 
@@ -62,6 +65,8 @@ export class ServerWebSocket {
 		this.frag = null; // 正在拼的分片消息：{ op, parts, size }
 		socket.on("data", (chunk) => this.#onData(chunk));
 		socket.on("close", () => this.#finish(this.closeCode ?? 1006));
+		// The peer closed its side without a close frame (HTTP sockets allow half-open): nothing more will come.
+		socket.on("end", () => socket.destroy());
 		socket.on("error", () => this.#finish(1006));
 		if (this.buf.length) queueMicrotask(() => this.#parse());
 	}

@@ -12,6 +12,12 @@
  */
 export const QUIET_STREAM_HEADER = "x-dsh-stream";
 export const QUIET_PING_MS = 45_000; // checked every 25 s, so a ping goes out at 50 s
+/**
+ * How long the LAN bridge lets an event stream sit silent before it frees the upstream. User report 2026-12-29: it was
+ * 60 s, but a quiet stream (a phone in the background) is pinged after 45 s, checked every 25 s, so up to 70 s apart,
+ * later still on a busy plugin, and those streams were cut again and again. 120 s is past that and still frees a dead one.
+ */
+export const SSE_BRIDGE_IDLE_MS = 120_000;
 
 /** Session records the phone's own notices, lock-screen card and home widgets are made from. */
 const KEPT_RECORDS = new Set(["turn/start", "turn/end", "todo/write", "session/title"]);

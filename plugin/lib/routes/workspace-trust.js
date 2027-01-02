@@ -10,6 +10,7 @@ import { mobileRemoteStateDir } from "../auto-config.js";
 import { sendJson } from "../http-util.js";
 import { McpError } from "../mcp-config.js";
 import { createWorkspaceTrust } from "../workspace-trust.js";
+import { workspacePaths } from "../workspace-dirs.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 const stores = new WeakMap();
@@ -21,7 +22,7 @@ export function workspaceTrustOf(deps, { stateDir } = {}) {
 		const ctx = deps.ctx;
 		store = createWorkspaceTrust({
 			dir: stateDir ?? deps.stateDir ?? mobileRemoteStateDir(),
-			workspaces: () => { try { return (ctx?.get?.("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } },
+			workspaces: () => { try { return workspacePaths(ctx?.get?.("workspaceRegistry")); } catch { return []; } },
 			logger: ctx?.logger,
 		});
 		stores.set(deps, store);

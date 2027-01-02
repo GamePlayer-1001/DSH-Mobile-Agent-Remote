@@ -2,7 +2,7 @@
  * T-239: deterministic recovery after compaction. User text stays in the plugin state directory;
  * only counts go into the live frame. No model call and no content in logs.
  */
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { sweepStaleTmp } from "./state-tmp.js";
@@ -74,6 +74,34 @@ export function gitRestoreSummary(cwd) {
 	} catch { return ""; }
 }
 
+/**
+ * The same summary without holding up the plugin: three git runs one after another, child processes the event loop
+ * does not wait on (user report 2026-12-29: 32 long sessions compact often, and each compaction used to block the
+ * plugin for the whole of `git status` on the repository). Resolves to "" on any failure.
+ */
+export async function gitRestoreSummaryAsync(cwd) {
+	try {
+		if (typeof cwd !== "string" || !cwd || isProtectedPath(cwd)) return "";
+		const git = resolveGit();
+		if (!git) return "";
+		const deadline = performance.now() + 10_000;
+		const run = (args) => new Promise((done, failed) => {
+			const timeout = Math.floor(deadline - performance.now());
+			if (timeout <= 0) return failed(new Error("git deadline"));
+			execFile(git, [...GIT_SAFE_ARGS, "-c", "core.quotepath=off", "--literal-pathspecs", ...args], {
+				cwd, timeout, maxBuffer: 2 * 1024 * 1024, encoding: "utf8", windowsHide: true, env: gitEnv(),
+			}, (err, stdout) => (err ? failed(Object.assign(err, { status: typeof err.code === "number" ? err.code : undefined })) : done(stdout)));
+		});
+		let names = "";
+		try { names = await run(["config", "--null", "--name-only", "--get-regexp", FILTER_CONFIG_RE]); }
+		catch (err) { if (err?.status !== 1) return ""; }
+		const overrides = filterOverrides(names);
+		const stat = await run([...overrides, "diff", "--no-ext-diff", "--no-textconv", "--stat", "--", "."]);
+		const status = await run([...overrides, "status", "--short", "--no-renames", "--", "."]);
+		return clampRestoreText([stat.trim(), status.trim()].filter(Boolean).join("\n"), 1500);
+	} catch { return ""; }
+}
+
 function recordText(record) {
 	return [HEADER, "最近意图：", ...record.intents.map((s) => `- ${s}`),
 		"改动的文件（工具记录）：", ...record.files.map((s) => `- ${s}`),
@@ -81,7 +109,7 @@ function recordText(record) {
 }
 
 /** enabled is the computer's setting. Off does not read disk, register a feature/provider, or track events. */
-export function createContextRestore({ enabled = true, gitSummary = gitRestoreSummary, broadcast, logger, now = Date.now, stateDir, maxStateBytes = MAX_STATE_BYTES } = {}) {
+export function createContextRestore({ enabled = true, gitSummary = gitRestoreSummaryAsync, broadcast, logger, now = Date.now, stateDir, maxStateBytes = MAX_STATE_BYTES } = {}) {
 	const sessions = new Map();
 	const file = enabled ? join(stateDir ?? mobileRemoteStateDir(), RESTORE_FILE) : null;
 	const roots = enabled ? protectedRoots() : [];
@@ -183,7 +211,12 @@ export function createContextRestore({ enabled = true, gitSummary = gitRestoreSu
 			}
 			const s = touch(session.id);
 			let diffSummary = "";
-			try { diffSummary = clampRestoreText(gitSummary(session.header?.cwd || s.cwd), 1500); } catch { /* Git optional */ }
+			let later = null;
+			try {
+				const got = gitSummary(session.header?.cwd || s.cwd);
+				if (typeof got?.then === "function") later = got;
+				else diffSummary = clampRestoreText(got, 1500);
+			} catch { /* Git optional */ }
 			// usage-history aggregates tokens only; use the permitted per-record counter for this non-model operation.
 			const record = { id: randomUUID(), sessionId: session.id, at: now(), seq: Number.isSafeInteger(event.seq) ? event.seq : null, intents: [...s.intents],
 				files: s.files.filter((p) => safePath(p)), diffSummary, restoreCount: (s.records.at(-1)?.restoreCount ?? 0) + 1 };
@@ -191,6 +224,13 @@ export function createContextRestore({ enabled = true, gitSummary = gitRestoreSu
 			s.records = [...s.records, record].slice(-MAX_RECORDS);
 			s.pendingId = record.id;
 			save();
+			// The Git summary arrives after the record: until then the record goes without it (it is optional).
+			if (later) void later.then((summary) => {
+				if (disposed || typeof summary !== "string" || summary === "" || !s.records.includes(record)) return;
+				record.diffSummary = clampRestoreText(summary, 1500);
+				record.text = recordText(record);
+				save();
+			}, () => {});
 			try { broadcast?.({ type: "context/restored", sessionId: session.id, id: record.id, at: record.at,
 				intents: record.intents.length, files: record.files.length }); } catch { /* live transport optional */ }
 			return record;

@@ -85,6 +85,11 @@ export const FEATURES = Object.freeze([
 	// DSH 0.3's optional "execHostOption"; `available: false` without it), GET /api/exec-host/dirs and POST
 	// /api/exec-host/select {confirm:true} (lib/host-exec-host.js). Older plugins: the app shows no "Runs on" row.
 	"exec-host",
+	// T-423: DSH 0.4's folders on other computers (a workspace per folder, its conversations run there). GET
+	// /api/exec-host/workspaces (hosts and remote workspaces, `available: false` without the host's bundle), POST
+	// /api/exec-host/connect {host} with GET polling for the stage, POST /api/exec-host/workspaces {host, cwd}; GET
+	// /api/exec-host answers `fixed: true` there (lib/host-exec-workspaces.js). Older plugins: no remote folders.
+	"exec-host-workspaces",
 	// Toolbox (T-52): GET /api/toolbox/local and /api/toolbox/package?folder= (hand-made tools in this PC's
 	// toolbox folder), GET /api/toolbox/offers/<id> and POST /api/toolbox/offer-result (the agent's
 	// `toolbox_offer_tool`, sent as the SSE frame `toolbox-offer`). The app installs only after the user confirms.

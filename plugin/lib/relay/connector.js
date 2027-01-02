@@ -190,7 +190,7 @@ export class RelayConnector {
 		this.answerHandlers.add(handler);
 		return () => this.answerHandlers.delete(handler);
 	}
-	static TIMING = Object.freeze({ handshakeMs: 15_000, pingMs: 20_000, pongMs: 10_000, deadMs: 75_000, firstFrameMs: 15_000, backoffMinMs: 1_000, backoffMaxMs: 30_000, stableMs: 30_000, conflictMinMs: 15_000, conflictMaxMs: 300_000, maxSessionsPerLink: 16, kickAckMs: 2_000, maxDirect: 16, maxDirectPerIp: 4, directHelloMs: 3_000, directOpenMs: 5_000, failoverMs: 5_000, fullRetryMs: 60_000,
+	static TIMING = Object.freeze({ handshakeMs: 15_000, pingMs: 20_000, pongMs: 10_000, deadMs: 75_000, firstFrameMs: 15_000, backoffMinMs: 1_000, backoffMaxMs: 30_000, stableMs: 30_000, conflictMinMs: 15_000, conflictMaxMs: 300_000, maxSessionsPerLink: 16, kickAckMs: 2_000, maxDirect: 16, maxDirectPerIp: 4, directStaleMs: 150_000, directHelloMs: 3_000, directOpenMs: 5_000, failoverMs: 5_000, fullRetryMs: 60_000,
 		// T-306: how long sessions wait for the relay link to come back, the fastest retry meanwhile, when this PC confirms
 		// what it got (after ackMs, or sooner past ackFrames / ackBytes), and how much unconfirmed output it keeps.
 		// T-419: a node is left after this long without a phone or a knock; the main relay may be gone this long before
@@ -311,12 +311,24 @@ export class RelayConnector {
 	 * 每个来源地址的上限是为了让局域网里的别的设备占不满全部名额，把真正的手机挤到收费的中继上去。
 	 */
 	acceptDirect(ws, { ip = "", route = "direct" } = {}) {
-		let fromIp = 0;
 		const key = directIpKey(ip); // T-380: an IPv6 /64 is one address
-		for (const l of this.direct) if (directIpKey(l.ip) === key) fromIp++;
-		if (this.direct.size >= this.timing.maxDirect || fromIp >= this.timing.maxDirectPerIp) {
-			ws.close(4430, "host busy");
-			return null;
+		const sameIp = () => [...this.direct].filter((l) => directIpKey(l.ip) === key);
+		const full = () => this.direct.size >= this.timing.maxDirect || sameIp().length >= this.timing.maxDirectPerIp;
+		if (full()) {
+			// User report 2026-12-29: links of a phone that moved off the network stay until TCP notices, and they kept
+			// its new link out ("host busy") for many minutes. A full slot goes to the newcomer when the link holding it
+			// has been silent longer than a phone ever is (20 s pings, 45-60 s in its quiet mode): the most silent, this address first.
+			const now = Date.now();
+			const stale = (list) => list.filter((l) => now - l.heardAt >= this.timing.directStaleMs).sort((a, b) => a.heardAt - b.heardAt)[0];
+			const victim = (sameIp().length >= this.timing.maxDirectPerIp ? stale(sameIp()) : null) ?? (this.direct.size >= this.timing.maxDirect ? stale([...this.direct]) : null);
+			if (victim) {
+				victim.ws.close(4409, "replaced");
+				victim.dispose();
+			}
+			if (full()) {
+				ws.close(4430, "host busy");
+				return null;
+			}
 		}
 		// 撤销设备要能踢掉直连会话：中继停着（stop 取消了订阅）时也一样
 		this.unsubscribe ??= this.devices.onRevoke((id) => this.dropDevice(id));
@@ -1118,6 +1130,7 @@ class DirectLink {
 		const connId = hex(randomBytes(8));
 		this.session = new GuestSession(this, connId);
 		this.sessions.set(connId, this.session);
+		this.heardAt = Date.now();
 		ws.on("message", (data) => this.#onMessage(data));
 		ws.on("close", () => this.dispose());
 		this.control({ t: "hello", host: true });
@@ -1153,6 +1166,7 @@ class DirectLink {
 	}
 	#onMessage(data) {
 		if (this.closed) return;
+		this.heardAt = Date.now();
 		if (typeof data !== "string") return void this.session.onFrame(data);
 		let msg = null;
 		try {

@@ -48,7 +48,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { git, gitLocation } from "./acp/parallel.js";
 import { FILTER_CONFIG_RE, filterOverrides } from "./git-safe.js";
 import { SECRET_NAME } from "./git-changes.js";
-import { isProtectedPath } from "./protected-paths.js";
+import { createProtectedPathChecker, isProtectedPath } from "./protected-paths.js";
 import { hasSecretPart } from "./secret-paths.js";
 
 export const REF_ROOT = "refs/dsh/checkpoints";
@@ -84,12 +84,31 @@ const inside = (dir, path) => {
 	return part !== "" && part !== ".." && !part.startsWith(`..${sep}`) && !isAbsolute(part);
 };
 
-/** A path no checkpoint reads, keeps or writes: secrets (never read), protected paths, anything outside the root. */
-export function leftOut(root, rel) {
+/**
+ * A path no checkpoint reads, keeps or writes: secrets (never read), protected paths, anything outside the root.
+ * `isProtected`: a batch checker (createProtectedPathChecker) when many paths are judged at once.
+ */
+export function leftOut(root, rel, isProtected = isProtectedPath) {
 	if (typeof rel !== "string" || rel === "" || rel.includes("\0")) return true;
 	if (SECRET_NAME.test(rel) || hasSecretPart(rel)) return true;
 	const full = join(root, rel);
-	return !inside(root, full) || isProtectedPath(full);
+	return !inside(root, full) || isProtected(full);
+}
+
+/** Paths are judged in slices with a pause between, so a big repository never holds up the plugin for long. */
+const SLICE = 256;
+const pause = () => new Promise((r) => setImmediate(r));
+
+/** `paths` split into the ones left out and the rest, each path checked once, every folder resolved once. */
+export async function splitLeftOut(root, paths) {
+	const check = createProtectedPathChecker();
+	const drop = [];
+	const keep = [];
+	for (let i = 0; i < paths.length; i++) {
+		if (i > 0 && i % SLICE === 0) await pause();
+		(leftOut(root, paths[i], check) ? drop : keep).push(paths[i]);
+	}
+	return { drop, keep };
 }
 
 async function filters(root) {
@@ -125,8 +144,11 @@ async function seedIndex(from, to) {
 /** Untracked files worth keeping: regular files and symlinks up to MAX_FILE_BYTES, not nested repositories. */
 async function keptUntracked(root, paths) {
 	const out = [];
+	const check = createProtectedPathChecker();
+	let n = 0;
 	for (const rel of paths) {
-		if (rel.endsWith("/") || leftOut(root, rel)) continue;
+		if (++n % SLICE === 0) await pause();
+		if (rel.endsWith("/") || leftOut(root, rel, check)) continue;
 		try {
 			const st = await lstat(join(root, rel));
 			if (st.isSymbolicLink() || (st.isFile() && st.size <= MAX_FILE_BYTES)) out.push(rel);
@@ -157,8 +179,9 @@ async function treeOfWorktree(loc, { temporary, fn } = {}) {
 			else await run(["read-tree", "--empty"]);
 			const cached = fields(await run(["ls-files", "-z", "--cached"], { limit: LIST_LIMIT }));
 			const others = fields(await run(["ls-files", "-z", "--others", "--exclude-standard"], { limit: LIST_LIMIT }));
-			const drop = cached.filter((rel) => leftOut(loc.root, rel));
-			const keep = [...new Set([...cached.filter((rel) => !leftOut(loc.root, rel)), ...await keptUntracked(loc.root, others)])];
+			const split = await splitLeftOut(loc.root, cached);
+			const drop = split.drop;
+			const keep = [...new Set([...split.keep, ...await keptUntracked(loc.root, others)])];
 			if (keep.length > MAX_PATHS) throw fail(413, "checkpoint-too-large");
 			// A secret or protected file that is tracked stays out of the tree: never read, never written back.
 			if (drop.length) await run(["update-index", "-z", "--force-remove", "--stdin"], { input: `${drop.join("\0")}\0` });

@@ -4,7 +4,8 @@
  * (/session-search, #8: the host's own index or text scan, nothing stored) and search inside one conversation
  * (/session-find, lib/host-session-find.js), plus the session panel (/session-info, /session-rename,
  * lib/host-session-info.js) the task timeline (/timeline, T-332, lib/host-timeline.js)
- * and where a conversation's tools run (/exec-host, T-336, lib/host-exec-host.js).
+ * and where a conversation's tools run (/exec-host, T-336, lib/host-exec-host.js; DSH 0.4's remote workspaces, T-423,
+ * lib/host-exec-workspaces.js).
  *
  * The handlers live in lib/host-schedule.js, lib/host-team.js and lib/host-plugins.js; they are built once per
  * plugin instance (keyed on its routeDeps) and read the host services lazily through `ctx.get`. The path check
@@ -85,6 +86,11 @@ function handlersFor(deps) {
 		}),
 		execHost: createExecHostRoutes({
 			apiRpc: (...args) => deps.apiRpc(...args),
+			// T-423 (DSH 0.4): the host-list and connection streams, the service (for its presence and store) and the
+			// workspace list a new remote folder joins.
+			apiStream: (endpoint, args, signal) => deps.hostGateway.stream(endpoint, args, { signal }),
+			execHostOption: () => ctx.get("execHostOption"),
+			workspaceRegistry: () => ctx.get("workspaceRegistry"),
 			toolExecHosts: () => ctx.get("toolExecHosts"),
 			sessions: () => ctx.get("sessions"),
 			projections: () => ctx.get("sessionProjections"),

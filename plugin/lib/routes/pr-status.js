@@ -9,6 +9,7 @@
  */
 import { sendJson } from "../http-util.js";
 import { createPrStatus } from "../pr-status.js";
+import { workspacePaths } from "../workspace-dirs.js";
 import { NOT_HANDLED } from "./route-groups.js";
 
 const services = new WeakMap();
@@ -18,7 +19,7 @@ export function prStatusOf(deps) {
 	if (!service) {
 		const get = (name) => { try { return deps.ctx?.get?.(name); } catch { return undefined; } };
 		service = createPrStatus({
-			workspaces: () => { try { return (get("workspaceRegistry")?.list?.() ?? []).map((w) => w?.path); } catch { return []; } },
+			workspaces: () => workspacePaths(get("workspaceRegistry")),
 			sessionCwd: (id) => {
 				try {
 					const cwd = get("sessions")?.get?.(id)?.header?.cwd;
